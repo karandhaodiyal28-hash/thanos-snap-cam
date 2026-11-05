@@ -1,0 +1,979 @@
+/* Thanos Snap Cam - MAIN world engine (v1.1)
+   Runs in the page world before site scripts. Overrides getUserMedia so every
+   camera stream flows through the effects pipeline:
+       camera -> [person segmentation via engine iframe] -> canvas compositing
+   Effects: Thanos dust dissolve / fast fade, virtual background, real-room
+   auto-fill ("empty room" reconstruction) when you vanish.
+
+   v1.1 performance model:
+   - "None" mode while visible = true passthrough (video drawn straight to the
+     output canvas; no per-frame compositing at all).
+   - Segmentation feed is downscaled (320px) and throttled to ~15 fps.
+   - The empty room is a persistent 480px background MODEL: real room pixels
+     are latched over time wherever the person is not, so when you vanish the
+     actual room behind you shows up (onion-peel), not a blur.
+   - No full-resolution canvas blur filters per frame (blur base is cached).
+   - Particle colors are sampled from one ImageData per frame.
+   100% on-device: no frame ever leaves the browser. */
+
+'use strict';
+
+(() => {
+  if (window.__THANOS_CAM__) return;
+  try { Object.defineProperty(window, '__THANOS_CAM__', { value: true }); } catch (e) { return; }
+
+  /* ------------------------------------------------------------------ */
+  /* State                                                               */
+  /* ------------------------------------------------------------------ */
+
+  const DEFAULT_CFG = {
+    enabled: true,
+    sitePrefs: {},
+    snapDetect: true,
+    sensitivity: 'medium',
+    bgMode: 'none',
+    bgPreset: 'space',
+    bgSolid: '#2a1a4a',
+    bgCustom: '',
+    effectMode: 'dust',
+    dissolveMs: 2400,
+    particles: 'high',
+    autoRestoreMin: 0,
+    fps: 30
+  };
+
+  const cfg = Object.assign({}, DEFAULT_CFG);
+  let cfgReceived = false;
+  let frameUrl = null;
+
+  const pipes = new Set();
+
+  // Global persona state (one person, possibly many camera pipelines).
+  const persona = { mode: 'visible', since: 0, runId: 0, cells: null, autoTimer: 0 };
+  const particles = [];
+
+  // Global shared mask (engine iframe -> here).
+  let gMask = null;       // ImageBitmap (mask canvas 256x144)
+  let gMaskTs = 0;
+
+  let iframe = null;
+  let iframeReady = false;
+  let lastReport = '';
+  let lastDrawTs = 0;
+  let rafStarted = false;
+  let bgImg = null;       // Image for preset/custom background
+  let bgImgKey = '';
+
+  /* ------------------------------------------------------------------ */
+  /* Small utils                                                         */
+  /* ------------------------------------------------------------------ */
+
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const rand = Math.random;
+
+  function report(status) {
+    if (status === lastReport) return;
+    lastReport = status;
+    try { window.dispatchEvent(new CustomEvent('thanos-status', { detail: status })); } catch (e) {}
+  }
+
+  function effEnabled() {
+    try {
+      const sp = cfg.sitePrefs && cfg.sitePrefs[location.origin];
+      return !!cfg.enabled && !(sp && sp.enabled === false);
+    } catch (e) { return !!cfg.enabled; }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Config (from bridge / test page)                                    */
+  /* ------------------------------------------------------------------ */
+
+  window.addEventListener('thanos-cfg', (e) => {
+    const d = e.detail || {};
+    cfgReceived = true;
+    Object.assign(cfg, d);
+    if (d.frameUrl) frameUrl = d.frameUrl;
+    if (!bgImgKey || bgImgKey !== bgKey()) loadBgImage();
+    syncCfgToFrame();
+    syncSnapDetect();
+  });
+
+  function bgKey() {
+    return cfg.bgMode === 'preset' ? ('preset:' + cfg.bgPreset)
+      : cfg.bgMode === 'custom' ? ('custom:' + (cfg.bgCustom || '').slice(-48))
+      : '';
+  }
+
+  function loadBgImage() {
+    bgImg = null;
+    bgImgKey = bgKey();
+    let src = null;
+    if (cfg.bgMode === 'preset') {
+      try { src = new URL('assets/bg-' + cfg.bgPreset + '.jpg', location.href).href; } catch (e) {}
+      if (frameUrl) {
+        // resolve relative to extension root via frame URL
+        try { src = new URL('assets/bg-' + cfg.bgPreset + '.jpg', frameUrl.replace('frame/frame.html', '')).href; } catch (e) {}
+      }
+    } else if (cfg.bgMode === 'custom' && cfg.bgCustom) {
+      src = cfg.bgCustom;
+    }
+    if (!src) return;
+    const im = new Image();
+    im.onload = () => { bgImg = im; };
+    im.src = src;
+  }
+
+  // Handshake with the isolated-world bridge. Retries until config arrives.
+  let readyTries = 0;
+  function announceReady() {
+    try { window.dispatchEvent(new CustomEvent('thanos-main-ready', { detail: { v: 1 } })); } catch (e) {}
+  }
+  announceReady();
+  const readyIv = setInterval(() => {
+    readyTries++;
+    if (cfgReceived || readyTries > 50) { clearInterval(readyIv); return; }
+    announceReady();
+  }, 400);
+
+  // Extension-page fallback (test page): derive frame URL from location.
+  function ensureFrameUrl() {
+    if (frameUrl) return frameUrl;
+    try {
+      if (location.protocol === 'chrome-extension:') {
+        frameUrl = new URL('frame/frame.html', location.href).href;
+        return frameUrl;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Engine iframe (extension origin; runs MediaPipe segmentation)        */
+  /* ------------------------------------------------------------------ */
+
+  function ensureIframe() {
+    if (iframe) return iframe;
+    const url = ensureFrameUrl();
+    if (!url) return null;
+    try {
+      iframe = document.createElement('iframe');
+      iframe.src = url;
+      iframe.setAttribute('aria-hidden', 'true');
+      iframe.setAttribute('title', 'thanos-cam-engine');
+      iframe.style.cssText = 'position:fixed;left:0;top:0;width:3px;height:3px;' +
+        'opacity:0.01;border:0;margin:0;padding:0;pointer-events:none;z-index:-2147483647;overflow:hidden;';
+      const host = document.documentElement || document.body;
+      if (host) host.appendChild(iframe);
+      else return (iframe = null);
+    } catch (e) { return (iframe = null); }
+
+    window.addEventListener('message', (e) => {
+      if (!iframe || e.source !== iframe.contentWindow) return;
+      const d = e.data;
+      if (!d || typeof d !== 'object' || d.ch !== 'thanos') return;
+      if (d.t === 'hello') {
+        sendToFrame({ t: 'init', cfg: {} });
+      } else if (d.t === 'ready') {
+        iframeReady = true;
+        syncCfgToFrame();
+      } else if (d.t === 'mask') {
+        if (gMask) { try { gMask.close(); } catch (e2) {} }
+        gMask = d.bmp;
+        gMaskTs = performance.now();
+      }
+    });
+    return iframe;
+  }
+
+  function sendToFrame(msg, transfer) {
+    if (iframe && iframe.contentWindow) {
+      msg.ch = 'thanos';
+      try { iframe.contentWindow.postMessage(msg, '*', transfer || []); } catch (e) {}
+    }
+  }
+
+  function syncCfgToFrame() {
+    if (!iframeReady) return;
+    sendToFrame({ t: 'init', cfg: { segOn: effEnabled() } });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* getUserMedia override                                               */
+  /* ------------------------------------------------------------------ */
+
+  const md = navigator.mediaDevices;
+  if (!md || !md.getUserMedia) return;
+
+  const origGUM = md.getUserMedia.bind(md);
+
+  function getUserMedia(constraints) {
+    return origGUM(constraints).then((stream) => {
+      try {
+        if (!stream) return stream;
+        const wantsVideo = !!(constraints && constraints.video) &&
+          stream.getVideoTracks && stream.getVideoTracks().length > 0;
+        if (!wantsVideo) return stream;
+        if (!effEnabled()) { report('off'); return stream; }
+        return wrapStream(stream);
+      } catch (err) {
+        try { console.warn('[ThanosCam] passthrough:', err); } catch (e) {}
+        return stream;
+      }
+    });
+  }
+  try { Object.defineProperty(getUserMedia, 'name', { value: 'getUserMedia', configurable: true }); } catch (e) {}
+  try {
+    const fts = Function.prototype.toString;
+    if (!Function.prototype.__thanosFts) {
+      const patched = function toString() {
+        if (this === getUserMedia) return 'function getUserMedia() { [native code] }';
+        return fts.call(this);
+      };
+      Object.defineProperty(Function.prototype, '__thanosFts', { value: true, configurable: true });
+      Function.prototype.toString = patched;
+    }
+  } catch (e) {}
+
+  try { md.getUserMedia = getUserMedia; } catch (e) { return; }
+
+  /* ------------------------------------------------------------------ */
+  /* Pipeline creation                                                   */
+  /* ------------------------------------------------------------------ */
+
+  function makeCanvas(w, h) {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    return c;
+  }
+
+  async function wrapStream(stream) {
+    ensureIframe();
+    syncCfgToFrame();
+
+    const srcTrack = stream.getVideoTracks()[0];
+    if (!srcTrack) return stream;
+
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.autoplay = true;
+    video.srcObject = stream;
+
+    // Start as fast as the camera allows (1.5s safety cap, was 2.5s).
+    await new Promise((resolve) => {
+      let done = false;
+      const fin = () => { if (!done) { done = true; resolve(); } };
+      const to = setTimeout(fin, 1500);
+      if (video.readyState >= 2 && video.videoWidth) { clearTimeout(to); fin(); return; }
+      video.addEventListener('canplay', () => { clearTimeout(to); fin(); }, { once: true });
+      video.addEventListener('loadedmetadata', () => {
+        if (video.videoWidth) { clearTimeout(to); fin(); }
+      }, { once: true });
+      try { video.play().catch(() => {}); } catch (e) {}
+    });
+    try { await video.play(); } catch (e) {}
+
+    // If the camera never produced frames, fall back to the raw stream.
+    if (video.readyState < 2 || !video.videoWidth) {
+      throw new Error('source video not ready');
+    }
+
+    const vw = video.videoWidth || 1280;
+    const vh = video.videoHeight || 720;
+    const scale = Math.min(1, 1280 / vw, 720 / vh);
+    const W = Math.max(2, Math.round(vw * scale / 2) * 2);
+    const H = Math.max(2, Math.round(vh * scale / 2) * 2);
+
+    const fps = clamp(cfg.fps | 0 || 30, 15, 30);
+
+    // Output + compositing canvases (all GPU-backed, no willReadFrequently).
+    const out = makeCanvas(W, H);
+    const work = makeCanvas(W, H);
+    const person = makeCanvas(W, H);
+    const roomOut = makeCanvas(W, H);   // upscaled real-room model
+    const blurCache = makeCanvas(W, H); // pre-rendered blurred base
+
+    // Small helper canvases (cheap CPU readback is fine here).
+    const mw = 480;
+    const mh = Math.max(2, Math.round(480 * H / W / 2) * 2);
+    const model = makeCanvas(mw, mh);   // persistent empty-room model
+    const mSmall = makeCanvas(mw, mh);  // frame downscaled for model update
+    const mMask = makeCanvas(mw, mh);   // mask downscaled for model update
+    const sendW = 320;
+    const sendH = Math.max(2, Math.round(320 * H / W / 2) * 2);
+    const sendC = makeCanvas(sendW, sendH); // downscaled segmentation feed
+    const sample = makeCanvas(64, 36);  // tiny frame for dust tinting
+
+    const pipe = {
+      video, out, work, person, roomOut, blurCache,
+      model, mSmall, mMask, sendC, sample,
+      W, H, mw, mh, sendW, sendH,
+      dead: false, armedTs: performance.now(),
+      lastSend: 0, lastER: 0, lastBlur: 0,
+      erReady: false,
+      modelKnown: new Uint8Array(mw * mh),
+      modelPx: new Uint8ClampedArray(mw * mh * 3),
+      modelId: null, sampleId: null,
+      octx: out.getContext('2d'),
+      wctx: work.getContext('2d'),
+      pctx: person.getContext('2d'),
+      roCtx: roomOut.getContext('2d'),
+      bcCtx: blurCache.getContext('2d'),
+      mctx: model.getContext('2d'),
+      msCtx: mSmall.getContext('2d', { willReadFrequently: true }),
+      mmCtx: mMask.getContext('2d', { willReadFrequently: true }),
+      sCtx: sendC.getContext('2d'),
+      xctx: sample.getContext('2d', { willReadFrequently: true })
+    };
+
+    pipes.add(pipe);
+    startRaf();
+
+    const outStream = out.captureStream(fps);
+    try { stream.getAudioTracks().forEach((t) => outStream.addTrack(t)); } catch (e) {}
+
+    const newStream = new MediaStream(outStream.getTracks());
+    const outTrack = newStream.getVideoTracks()[0];
+
+    // Propagate stop() to the source track & tear the pipeline down.
+    const origStop = outTrack.stop.bind(outTrack);
+    outTrack.stop = function () {
+      try { srcTrack.stop(); } catch (e) {}
+      destroyPipe(pipe);
+      return origStop();
+    };
+    srcTrack.addEventListener('ended', () => destroyPipe(pipe));
+
+    // Forward constraints to the real camera track; never reject on our side.
+    if (outTrack.applyConstraints) {
+      const origAC = outTrack.applyConstraints.bind(outTrack);
+      outTrack.applyConstraints = function (c) {
+        try { const p = srcTrack.applyConstraints && srcTrack.applyConstraints(c); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+        return origAC(c).catch(() => {});
+      };
+    }
+
+    try {
+      Object.defineProperty(outTrack, 'label', {
+        value: 'ThanosCam (' + (srcTrack.label || 'camera') + ')', configurable: true
+      });
+    } catch (e) {}
+
+    syncSnapDetect();
+    report('armed');
+    return newStream;
+  }
+
+  function destroyPipe(pipe) {
+    if (!pipe || pipe.dead) return;
+    pipe.dead = true;
+    pipes.delete(pipe);
+    try { pipe.video.srcObject = null; } catch (e) {}
+    if (pipes.size === 0) {
+      persona.mode = 'visible';
+      persona.cells = null;
+      particles.length = 0;
+      stopSnapDetect();
+      report('off');
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Master draw loop (rAF + interval + audio-tick for background tabs)  */
+  /* ------------------------------------------------------------------ */
+
+  function startRaf() {
+    if (rafStarted) return;
+    rafStarted = true;
+    const raf = () => {
+      tickDraw();
+      requestAnimationFrame(raf);
+    };
+    requestAnimationFrame(raf);
+    setInterval(tickDraw, 33); // backup when rAF is throttled
+  }
+
+  function tickDraw() {
+    const now = performance.now();
+    if (now - lastDrawTs < 24) return;
+    lastDrawTs = now;
+    if (!pipes.size && !particles.length) return; // fully idle
+    drawAll(now);
+  }
+
+  function drawAll(now) {
+    // Persona state machine transitions.
+    if (persona.mode === 'dissolving') {
+      const dur = cfg.effectMode === 'fade' ? Math.min(900, cfg.dissolveMs) : cfg.dissolveMs;
+      if (now - persona.since >= dur) {
+        persona.mode = 'gone';
+        report('vanished');
+        scheduleAutoRestore();
+      }
+    } else if (persona.mode === 'materializing') {
+      if (now - persona.since >= 1100) {
+        persona.mode = 'visible';
+        persona.cells = null;
+        report('armed');
+      }
+    }
+
+    for (const pipe of pipes) drawPipe(pipe, now);
+
+    // Particle physics once per frame.
+    if (particles.length) stepParticles(0.033);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Per-pipeline rendering                                              */
+  /* ------------------------------------------------------------------ */
+
+  function drawPipe(pipe, now) {
+    if (pipe.dead || pipe.video.readyState < 2) return;
+    const { W, H } = pipe;
+    const on = effEnabled();
+    const mode = persona.mode;
+
+    // Bypass: extension or site disabled -> raw passthrough, zero processing.
+    if (!on) {
+      try { pipe.octx.drawImage(pipe.video, 0, 0, W, H); } catch (e) {}
+      return;
+    }
+
+    // Feed the segmentation engine (downscaled + throttled to ~15 fps).
+    maybeSendFrame(pipe, now);
+
+    // TRUE passthrough: visible + "None" background -> camera as-is.
+    // Only the tiny background-model updater runs on the side.
+    if (mode === 'visible' && cfg.bgMode === 'none') {
+      try { pipe.octx.drawImage(pipe.video, 0, 0, W, H); } catch (e) { return; }
+      updateRoomModel(pipe, now);
+      drawParticlesTo(pipe.octx);
+      return;
+    }
+
+    // Full composite path (other bg modes, dissolving, gone, materializing).
+    try { pipe.wctx.drawImage(pipe.video, 0, 0, W, H); } catch (e) { return; }
+
+    updateRoomModel(pipe, now);
+    drawBase(pipe, now);
+
+    if (mode === 'gone') {
+      drawParticlesTo(pipe.octx);
+      return;
+    }
+
+    // Person cutout.
+    const hasMask = !!gMask && (now - gMaskTs < 700);
+    const degrade = !hasMask && (now - pipe.armedTs > 6000);
+    const p = pipe.pctx;
+    p.globalCompositeOperation = 'source-over';
+    p.clearRect(0, 0, W, H);
+    p.drawImage(pipe.work, 0, 0);
+    if (degrade) {
+      // No segmentation available: treat whole frame as person.
+      p.globalCompositeOperation = 'destination-in';
+      p.fillStyle = '#fff';
+      p.fillRect(0, 0, W, H);
+    } else if (hasMask) {
+      p.globalCompositeOperation = 'destination-in';
+      p.imageSmoothingEnabled = true;
+      p.drawImage(gMask, 0, 0, W, H);
+    } else {
+      // Waiting for the first mask: show raw frame.
+      pipe.octx.drawImage(pipe.work, 0, 0);
+      drawParticlesTo(pipe.octx);
+      return;
+    }
+    p.globalCompositeOperation = 'source-over';
+
+    let alpha = 1;
+    if (mode === 'dissolving') {
+      const dur = cfg.effectMode === 'fade' ? Math.min(900, cfg.dissolveMs) : cfg.dissolveMs;
+      const T = clamp((now - persona.since) / Math.max(300, dur), 0, 1);
+      if (cfg.effectMode === 'fade') {
+        alpha = 1 - T;
+      } else {
+        applyCellDissolve(pipe, T, now);
+      }
+    } else if (mode === 'materializing') {
+      const T = clamp((now - persona.since) / 1100, 0, 1);
+      alpha = T;
+      spawnSparkles(T);
+    }
+
+    pipe.octx.save();
+    pipe.octx.globalAlpha = clamp(alpha, 0, 1);
+    pipe.octx.drawImage(pipe.person, 0, 0);
+    pipe.octx.restore();
+    drawParticlesTo(pipe.octx);
+  }
+
+  function drawBase(pipe, now) {
+    const { W, H } = pipe;
+    const o = pipe.octx;
+
+    if (cfg.bgMode === 'solid') {
+      o.fillStyle = cfg.bgSolid || '#2a1a4a';
+      o.fillRect(0, 0, W, H);
+      return;
+    }
+    if (cfg.bgMode === 'preset' || cfg.bgMode === 'custom') {
+      if (bgImg) {
+        drawCover(o, bgImg, W, H);
+      } else {
+        o.fillStyle = '#160b28';
+        o.fillRect(0, 0, W, H);
+      }
+      return;
+    }
+
+    // 'none' | 'blur'
+    if (pipe.erReady) {
+      if (cfg.bgMode === 'blur') {
+        refreshBlurCache(pipe, now, pipe.roomOut);
+        o.drawImage(pipe.blurCache, 0, 0);
+      } else {
+        // The real room, auto-filled where the person used to be.
+        o.drawImage(pipe.roomOut, 0, 0);
+      }
+      return;
+    }
+
+    // Model not ready yet (first ~1s): blurred-frame emergency fallback.
+    refreshBlurCache(pipe, now, pipe.work);
+    o.drawImage(pipe.blurCache, 0, 0);
+  }
+
+  // Blurred base is re-rendered at ~8 fps, never per frame.
+  function refreshBlurCache(pipe, now, src) {
+    if (now - pipe.lastBlur < 120) return;
+    pipe.lastBlur = now;
+    const { W, H } = pipe;
+    const b = pipe.bcCtx;
+    b.save();
+    b.filter = 'blur(22px)';
+    const s = 1.12; // overscan so blurred edges stay inside the frame
+    b.drawImage(src, -W * (s - 1) / 2, -H * (s - 1) / 2, W * s, H * s);
+    b.restore();
+  }
+
+  function drawCover(ctx, img, W, H) {
+    const iw = img.width || img.videoWidth || 16;
+    const ih = img.height || img.videoHeight || 9;
+    const s = Math.max(W / iw, H / ih);
+    const dw = iw * s, dh = ih * s;
+    ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Segmentation feed (downscaled, ~15 fps)                             */
+  /* ------------------------------------------------------------------ */
+
+  function maybeSendFrame(pipe, now) {
+    if (!iframeReady || now - pipe.lastSend < 66) return;
+    pipe.lastSend = now;
+    try {
+      pipe.sCtx.drawImage(pipe.video, 0, 0, pipe.sendW, pipe.sendH);
+      createImageBitmap(pipe.sendC).then((bmp) => {
+        sendToFrame({ t: 'frame', bmp }, [bmp]);
+      }).catch(() => {});
+    } catch (e) {}
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Real-room model (onion-peel background reconstruction)               */
+  /*                                                                      */
+  /* A persistent 480px model of the room WITHOUT the person:             */
+  /*  - every ~420ms, camera pixels where the mask says "background"      */
+  /*    are latched into the model (slightly blended to denoise),         */
+  /*  - pixels covered by the person keep whatever the model last knew,   */
+  /*  - never-seen pixels are diffusion-filled from known neighbours.     */
+  /* So the room behind you accumulates as you move; when you vanish,     */
+  /* the actual room shows - not a blur.                                  */
+  /* ------------------------------------------------------------------ */
+
+  function updateRoomModel(pipe, now) {
+    if (now - pipe.lastER < 420) return;
+    // Freeze while vanished/dissolving: the room locks at the vanish moment
+    // and can never learn a ghost of the (hidden) person.
+    if (persona.mode !== 'visible') return;
+    const fresh = !!gMask && (now - gMaskTs < 900);
+    pipe.lastER = now;
+    if (!fresh) return; // never poison the model with a stale mask
+
+    const { mw, mh } = pipe;
+    const n = mw * mh;
+    const s = pipe.msCtx, m = pipe.mmCtx;
+
+    try {
+      s.filter = 'blur(1px)';
+      s.drawImage(pipe.video, 0, 0, mw, mh);
+      s.filter = 'none';
+      m.clearRect(0, 0, mw, mh);
+      m.drawImage(gMask, 0, 0, mw, mh);
+
+      const fid = s.getImageData(0, 0, mw, mh);
+      const mid = m.getImageData(0, 0, mw, mh);
+      const fp = fid.data, mp = mid.data;
+      const px = pipe.modelPx;
+      const known = pipe.modelKnown;
+
+      // 1. Latch real background pixels.
+      for (let i = 0; i < n; i++) {
+        const v = mp[i * 4] * 0.299 + mp[i * 4 + 1] * 0.587 + mp[i * 4 + 2] * 0.114;
+        if (v > 115) continue; // person (or soft edge): keep model value
+        const q = i * 3;
+        if (known[i]) {
+          // blend to denoise; fast enough convergence
+          px[q] = px[q] * 0.35 + fp[i * 4] * 0.65;
+          px[q + 1] = px[q + 1] * 0.35 + fp[i * 4 + 1] * 0.65;
+          px[q + 2] = px[q + 2] * 0.35 + fp[i * 4 + 2] * 0.65;
+        } else {
+          px[q] = fp[i * 4];
+          px[q + 1] = fp[i * 4 + 1];
+          px[q + 2] = fp[i * 4 + 2];
+          known[i] = 1;
+        }
+      }
+
+      // 2. Diffusion-fill never-seen pixels (usually just the person area).
+      const nb = [-1, 1, -mw, mw, -mw - 1, -mw + 1, mw - 1, mw + 1];
+      for (let pass = 0; pass < 12; pass++) {
+        const newly = [];
+        for (let i = 0; i < n; i++) {
+          if (known[i]) continue;
+          let a = 0, b = 0, c = 0, k = 0;
+          const cx = i % mw;
+          for (let j = 0; j < 8; j++) {
+            const idx = i + nb[j];
+            if (idx < 0 || idx >= n) continue;
+            if ((cx === 0 && (j === 0 || j === 4 || j === 5)) ||
+                (cx === mw - 1 && (j === 1 || j === 6 || j === 7))) continue;
+            if (!known[idx]) continue;
+            a += px[idx * 3]; b += px[idx * 3 + 1]; c += px[idx * 3 + 2]; k++;
+          }
+          if (k) newly.push(i, a / k, b / k, c / k);
+        }
+        for (let u = 0; u < newly.length; u += 4) {
+          const i = newly[u];
+          known[i] = 1;
+          px[i * 3] = newly[u + 1];
+          px[i * 3 + 1] = newly[u + 2];
+          px[i * 3 + 2] = newly[u + 3];
+        }
+        if (!newly.length) break;
+      }
+
+      // 3. Write the model out (reused ImageData buffer).
+      if (!pipe.modelId) pipe.modelId = pipe.mctx.createImageData(mw, mh);
+      const od = pipe.modelId, op = od.data;
+      for (let i = 0; i < n; i++) {
+        const q = i * 3, r = i * 4;
+        op[r] = px[q]; op[r + 1] = px[q + 1]; op[r + 2] = px[q + 2]; op[r + 3] = 255;
+      }
+      pipe.mctx.putImageData(od, 0, 0);
+
+      // 4. Upscale to output size with a whisper of blur.
+      const e = pipe.roCtx;
+      e.imageSmoothingEnabled = true;
+      e.filter = 'blur(1.5px)';
+      e.drawImage(pipe.model, 0, 0, pipe.W, pipe.H);
+      e.filter = 'none';
+      pipe.erReady = true;
+    } catch (err) {
+      /* keep previous model on transient failure */
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Thanos dust: cell grid dissolve + particle system                   */
+  /* ------------------------------------------------------------------ */
+
+  const CELL_COLS = 34;
+  const CELL_ROWS = 19;
+
+  function ensureCells() {
+    if (persona.cells && persona.runId === persona.cellsRun) return;
+    const cells = new Float32Array(CELL_COLS * CELL_ROWS);
+    for (let r = 0; r < CELL_ROWS; r++) {
+      for (let c = 0; c < CELL_COLS; c++) {
+        // Top of the body turns to dust first, with randomness.
+        cells[r * CELL_COLS + c] = (1 - r / (CELL_ROWS - 1)) * 0.62 + rand() * 0.38;
+      }
+    }
+    persona.cells = cells;
+    persona.cellsRun = persona.runId;
+    persona.cellsSpawned = new Uint8Array(CELL_COLS * CELL_ROWS);
+  }
+
+  function applyCellDissolve(pipe, T, now) {
+    ensureCells();
+    const { W, H } = pipe;
+    const cw = W / CELL_COLS, chh = H / CELL_ROWS;
+    const p = pipe.pctx;
+    const spawned = persona.cellsSpawned;
+
+    // One tiny readback per frame for particle tinting (was per particle!).
+    try {
+      pipe.xctx.drawImage(pipe.work, 0, 0, 64, 36);
+      pipe.sampleId = pipe.xctx.getImageData(0, 0, 64, 36);
+    } catch (e) {}
+
+    p.save();
+    p.globalCompositeOperation = 'destination-out';
+    for (let r = 0; r < CELL_ROWS; r++) {
+      for (let c = 0; c < CELL_COLS; c++) {
+        const i = r * CELL_COLS + c;
+        const a = clamp((T - persona.cells[i]) / 0.16, 0, 1);
+        if (a <= 0) continue;
+        p.globalAlpha = a;
+        p.fillStyle = '#000';
+        p.fillRect(Math.floor(c * cw), Math.floor(r * chh), Math.ceil(cw) + 1, Math.ceil(chh) + 1);
+
+        if (persona.mode === 'dissolving' && !spawned[i] && a > 0.25) {
+          spawned[i] = 1;
+          spawnDust(pipe, c * cw + cw / 2, r * chh + chh / 2, cw, chh);
+        }
+      }
+    }
+    p.restore();
+    p.globalAlpha = 1;
+  }
+
+  function sampleColor(pipe, x, y) {
+    let r = 230, g = 190, b = 120;
+    const id = pipe.sampleId;
+    if (id) {
+      const ix = clamp((x / pipe.W * 64) | 0, 0, 63);
+      const iy = clamp((y / pipe.H * 36) | 0, 0, 35);
+      const o = (iy * 64 + ix) * 4;
+      r = id.data[o]; g = id.data[o + 1]; b = id.data[o + 2];
+    }
+    // Warm golden dust tint.
+    return 'rgb(' + ((r * 0.55 + 255 * 0.45) | 0) + ',' +
+      ((g * 0.5 + 205 * 0.5) | 0) + ',' + ((b * 0.4 + 120 * 0.6) | 0) + ')';
+  }
+
+  function spawnDust(pipe, cx, cy, cw, chh) {
+    const nMap = { low: 2, medium: 4, high: 6 };
+    const n = nMap[cfg.particles] || 5;
+    if (particles.length > 4200) return;
+    for (let i = 0; i < n; i++) {
+      const x = cx + (rand() - 0.5) * cw;
+      const y = cy + (rand() - 0.5) * chh;
+      particles.push({
+        x, y,
+        vx: (rand() - 0.5) * 38,
+        vy: -(26 + rand() * 84),
+        life: 0.7 + rand() * 0.9,
+        age: 0,
+        size: 1 + rand() * 2.6,
+        col: sampleColor(pipe, x, y)
+      });
+    }
+  }
+
+  function spawnSparkles(T) {
+    if (particles.length > 800 || rand() > 0.5) return;
+    const n = 2;
+    for (let i = 0; i < n; i++) {
+      particles.push({
+        x: pipeW() * (0.2 + rand() * 0.6),
+        y: pipeH() * (0.2 + rand() * 0.6),
+        vx: (rand() - 0.5) * 14,
+        vy: -(8 + rand() * 22),
+        life: 0.4 + rand() * 0.5,
+        age: 0,
+        size: 1 + rand() * 2,
+        col: 'rgb(255,224,130)'
+      });
+    }
+  }
+
+  // Sparkles spawn across the first live pipeline's frame.
+  function pipeW() { const p = pipes.values().next().value; return p ? p.W : 640; }
+  function pipeH() { const p = pipes.values().next().value; return p ? p.H : 360; }
+
+  function stepParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.age += dt;
+      if (p.age >= p.life) { particles.splice(i, 1); continue; }
+      p.vy -= 16 * dt;
+      p.vx *= 0.995;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+  }
+
+  function drawParticlesTo(ctx) {
+    if (!particles.length) return;
+    ctx.save();
+    for (const p of particles) {
+      const a = 1 - p.age / p.life;
+      if (a <= 0) continue;
+      ctx.globalAlpha = a * 0.95;
+      ctx.fillStyle = p.col;
+      ctx.fillRect(p.x, p.y, p.size, p.size);
+    }
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Persona actions                                                     */
+  /* ------------------------------------------------------------------ */
+
+  function clearAutoRestore() {
+    if (persona.autoTimer) { clearTimeout(persona.autoTimer); persona.autoTimer = 0; }
+  }
+
+  function scheduleAutoRestore() {
+    clearAutoRestore();
+    const m = cfg.autoRestoreMin | 0;
+    if (m > 0 && persona.mode === 'gone') {
+      persona.autoTimer = setTimeout(() => { startMaterialize(); }, m * 60000);
+    }
+  }
+
+  function startDissolve() {
+    if (!pipes.size) return;
+    clearAutoRestore();
+    if (persona.mode === 'visible' || persona.mode === 'materializing') {
+      persona.mode = 'dissolving';
+      persona.since = performance.now();
+      persona.runId++;
+      ensureCells();
+      report('vanishing');
+    }
+  }
+
+  function startMaterialize() {
+    clearAutoRestore();
+    if (persona.mode === 'gone' || persona.mode === 'dissolving') {
+      persona.mode = 'materializing';
+      persona.since = performance.now();
+      report('restoring');
+    }
+  }
+
+  function toggleSnap() {
+    if (persona.mode === 'gone' || persona.mode === 'dissolving') startMaterialize();
+    else startDissolve();
+  }
+
+  window.addEventListener('thanos-cmd', (e) => {
+    const a = String(e.detail || '');
+    if (a === 'snap') startDissolve();
+    else if (a === 'restore') startMaterialize();
+    else if (a === 'toggle') toggleSnap();
+  });
+
+  window.__THANOS_API__ = {
+    snap: startDissolve,
+    restore: startMaterialize,
+    toggle: toggleSnap,
+    state: () => persona.mode,
+    cfg: () => Object.assign({}, cfg)
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* Snap sound detection (mic transient detector)                       */
+  /* ------------------------------------------------------------------ */
+
+  const SENS = {
+    low: { mult: 8.0, min: 0.050 },
+    medium: { mult: 5.0, min: 0.028 },
+    high: { mult: 3.2, min: 0.016 }
+  };
+
+  let au = null;
+
+  function syncSnapDetect() {
+    if (cfg.snapDetect && effEnabled() && pipes.size > 0) startSnapDetect();
+    else if (au && (!cfg.snapDetect || !effEnabled())) stopSnapDetect();
+  }
+  // Re-evaluate when pipelines appear/disappear.
+  const _sdAdd = pipes.add.bind(pipes);
+  pipes.add = (p) => { const r = _sdAdd(p); syncSnapDetect(); return r; };
+  const _sdDel = pipes.delete.bind(pipes);
+  pipes.delete = (p) => { const r = _sdDel(p); syncSnapDetect(); return r; };
+
+  async function startSnapDetect() {
+    if (au || !cfg.snapDetect) return;
+    try {
+      const stream = await origGUM({
+        audio: {
+          echoCancellation: false, noiseSuppression: false,
+          autoGainControl: false, channelCount: 1
+        }
+      });
+      if (au) { try { stream.getTracks().forEach((t) => t.stop()); } catch (e) {} return; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AC();
+      try { await ctx.resume(); } catch (e) {}
+      const src = ctx.createMediaStreamSource(stream);
+      const an = ctx.createAnalyser();
+      an.fftSize = 1024;
+      an.smoothingTimeConstant = 0.1;
+      src.connect(an);
+
+      // Silent script processor keeps drawing + detection alive even when the
+      // tab is hidden (audio callbacks are not timer-throttled).
+      const proc = ctx.createScriptProcessor(2048, 1, 1);
+      let n = 0;
+      proc.onaudioprocess = () => {
+        n = (n + 1) % 3;
+        if (n === 0) { detectTick(); lastDrawTs = 0; tickDraw(); }
+      };
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      src.connect(proc);
+      proc.connect(mute);
+      mute.connect(ctx.destination);
+
+      au = { stream, ctx, an, buf: new Float32Array(1024), hist: [], last: 0 };
+    } catch (e) {
+      au = null;
+    }
+  }
+
+  function stopSnapDetect() {
+    if (!au) return;
+    try { au.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+    try { au.ctx.close(); } catch (e) {}
+    au = null;
+  }
+
+  function detectTick() {
+    if (!au || !cfg.snapDetect || !effEnabled()) return;
+    try {
+      au.an.getFloatTimeDomainData(au.buf);
+      let sum = 0;
+      for (let i = 0; i < au.buf.length; i++) { const v = au.buf[i]; sum += v * v; }
+      const rms = Math.sqrt(sum / au.buf.length);
+      const h = au.hist;
+      h.push(rms);
+      if (h.length > 12) h.shift();
+
+      const s = SENS[cfg.sensitivity] || SENS.medium;
+      const sorted = h.slice().sort((a, b) => a - b);
+      const base = sorted[(sorted.length / 2) | 0] || 0.001;
+      const now = performance.now();
+      if (now - au.last < 1300) return;
+      const prev = h.length > 4 ? h[h.length - 5] : 0;
+      // Sharp transient: way above baseline + way above 80ms ago.
+      if (rms > s.min && rms > base * s.mult && rms > prev * 3 + 0.006) {
+        au.last = now;
+        // Mic snap vanishes only (restore stays manual per user preference).
+        if (persona.mode === 'visible' || persona.mode === 'materializing') startDissolve();
+      }
+    } catch (e) {}
+  }
+
+  // AudioContext autoplay-policy: resume on first user gesture.
+  document.addEventListener('pointerdown', () => {
+    if (au && au.ctx && au.ctx.state === 'suspended') { try { au.ctx.resume(); } catch (e) {} }
+  }, true);
+})();

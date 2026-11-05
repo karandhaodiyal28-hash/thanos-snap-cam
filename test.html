@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Thanos Snap Cam - Camera Test</title>
+  <style>
+    :root { --bg:#14091f; --card:#1f1233; --line:#3b2663; --txt:#f1e9ff; --dim:#a893c9; --acc:#8b5cf6; --gold:#f5b942; }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { background: radial-gradient(120% 90% at 20% 0%, #2a1250 0%, var(--bg) 55%); color:var(--txt);
+           font:15px/1.5 "Segoe UI", system-ui, sans-serif; min-height:100vh; padding:24px; }
+    .wrap { max-width:960px; margin:0 auto; }
+    h1 { font-size:22px; display:flex; align-items:center; gap:12px; }
+    h1 img { width:40px; height:40px; border-radius:10px; }
+    p.sub { color:var(--dim); margin:6px 0 18px; }
+    #video { width:100%; max-width:720px; border-radius:16px; background:#0b0616; border:1px solid var(--line); display:block; }
+    .row { display:flex; gap:10px; margin-top:14px; flex-wrap:wrap; align-items:center; }
+    button { border:0; border-radius:10px; padding:11px 18px; font-weight:700; font-size:14px; cursor:pointer; color:#fff;
+             background:linear-gradient(135deg,#a855f7,#6d28d9); transition:transform .08s; }
+    button:active { transform:scale(.97); }
+    button.gold { background:linear-gradient(135deg,#f5b942,#d97706); color:#241300; }
+    button.ghost { background:transparent; border:1px solid var(--line); }
+    button:disabled { opacity:.4; cursor:not-allowed; }
+    #status { padding:4px 14px; border-radius:20px; border:1px solid var(--line); font-size:13px; font-weight:600; color:var(--dim); }
+    #status.on { color:#34d399; border-color:rgba(52,211,153,.4); }
+    #status.gone { color:var(--gold); border-color:rgba(245,185,66,.5); }
+    .meter { width:100%; max-width:720px; height:10px; background:var(--card); border-radius:6px; margin-top:12px; overflow:hidden; }
+    .meter i { display:block; height:100%; width:0%; background:linear-gradient(90deg,#8b5cf6,#f5b942); transition:width .08s; }
+    .flash { color:var(--gold); font-weight:800; margin-left:10px; opacity:0; }
+    .flash.on { opacity:1; }
+    .note { color:var(--dim); font-size:13px; margin-top:16px; max-width:720px; }
+    .note b { color:var(--txt); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1><img src="assets/icon48.png" alt="">Thanos Snap Cam &mdash; Camera Test</h1>
+    <p class="sub">Same pipeline your video calls will use. Start the camera, try a snap!</p>
+
+    <video id="video" autoplay muted playsinline></video>
+
+    <div class="row">
+      <button id="start">Start camera</button>
+      <button id="snap" disabled>&#128074; SNAP</button>
+      <button id="restore" class="gold" disabled>&#8634; Come back</button>
+      <span id="status">Camera off</span>
+      <span class="flash" id="flash">&#10024; SNAP DETECTED!</span>
+    </div>
+
+    <div class="meter"><i id="micbar"></i></div>
+
+    <p class="note">
+      <b>Mic snap detection:</b> snap or clap near your mic &mdash; the bar shows mic level and the
+      effect fires when a sharp snap transient is detected (needs "Snap sound detection" enabled in the popup).<br>
+      <b>Tip:</b> what you see here is exactly what other people will see on Meet / Zoom / WhatsApp Web.
+    </p>
+  </div>
+
+  <!-- The engine itself (same MAIN-world script injected into normal pages) -->
+  <script src="content/inject-main.js"></script>
+  <script src="test.js"></script>
+</body>
+</html>

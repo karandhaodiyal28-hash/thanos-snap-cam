@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="../assets/icon48.png" alt="">
+    <div class="title">
+      <h1>Thanos Snap Cam</h1>
+      <span id="status" class="status st-idle">Checking&hellip;</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- Site / master -->
+    <section class="card">
+      <div class="row">
+        <div class="grow">
+          <div class="label">Effect enabled (global)</div>
+          <div class="hint">Arms the extension on every site</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="enabled"><span></span></label>
+      </div>
+      <div class="row" id="siteRow">
+        <div class="grow">
+          <div class="label">On this site</div>
+          <div class="hint" id="siteOrigin">-</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="siteOn"><span></span></label>
+      </div>
+    </section>
+
+    <!-- Actions -->
+    <section class="card">
+      <div class="actions">
+        <button id="btnSnap" class="btn snap">&#128074; SNAP!</button>
+        <button id="btnRestore" class="btn restore">&#8634; Come back</button>
+      </div>
+      <div class="hint center">Shortcut: <b>Alt+Shift+S</b> toggles snap / restore</div>
+    </section>
+
+    <!-- Snap sound -->
+    <section class="card">
+      <div class="row">
+        <div class="grow">
+          <div class="label">Snap sound detection</div>
+          <div class="hint">Listen via the call mic for a finger snap</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="snapDetect"><span></span></label>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="label">Sensitivity</div></div>
+        <select id="sensitivity">
+          <option value="low">Low (loud snaps only)</option>
+          <option value="medium">Medium</option>
+          <option value="high">High (whisper snaps)</option>
+        </select>
+      </div>
+    </section>
+
+    <!-- Effect -->
+    <section class="card">
+      <div class="label big">Vanish style</div>
+      <div class="radios">
+        <label class="radio"><input type="radio" name="effectMode" value="dust"><span>&#127758; Thanos dust</span></label>
+        <label class="radio"><input type="radio" name="effectMode" value="fade"><span>&#10022; Fast fade</span></label>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="label">Dust speed</div><input type="range" id="dissolveMs" min="800" max="4500" step="100"></div>
+        <span class="val" id="dissolveVal">2.4s</span>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="label">Dust amount</div></div>
+        <select id="particles">
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="label">Auto come-back</div><div class="hint">Safety net if you forget</div></div>
+        <select id="autoRestoreMin">
+          <option value="0">Off</option>
+          <option value="1">After 1 min</option>
+          <option value="2">After 2 min</option>
+          <option value="5">After 5 min</option>
+        </select>
+      </div>
+    </section>
+
+    <!-- Background -->
+    <section class="card">
+      <div class="label big">Background</div>
+      <div class="radios col">
+        <label class="radio"><input type="radio" name="bgMode" value="none"><span>None &mdash; real room (auto-filled when vanished)</span></label>
+        <label class="radio"><input type="radio" name="bgMode" value="blur"><span>Blur my room</span></label>
+        <label class="radio"><input type="radio" name="bgMode" value="preset"><span>Preset</span>
+          <select id="bgPreset" class="inline">
+            <option value="space">&#127756; Deep space</option>
+            <option value="aurora">&#127752; Aurora</option>
+            <option value="beach">&#127958; Beach</option>
+          </select>
+        </label>
+        <label class="radio"><input type="radio" name="bgMode" value="solid"><span>Solid</span>
+          <input type="color" id="bgSolid" class="inline" value="#2a1a4a">
+        </label>
+        <label class="radio"><input type="radio" name="bgMode" value="custom"><span>My image</span>
+          <button id="btnPick" class="btn tiny">Choose&hellip;</button>
+        </label>
+      </div>
+      <div id="customPreview" class="preview hidden">
+        <img id="previewImg" alt="">
+        <button id="btnClearCustom" class="btn tiny danger">Remove</button>
+      </div>
+      <input type="file" id="fileInput" accept="image/*" class="hiddenfile">
+    </section>
+
+    <!-- Test page -->
+    <section class="card">
+      <button id="btnTest" class="btn wide ghost">&#127909; Open camera test page</button>
+      <div class="hint center">Try the effects without joining any call</div>
+    </section>
+  </main>
+
+  <footer>
+    <span>All processing is 100% on-device &middot; v1.1.0</span>
+    <span id="toast" class="toast"></span>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,118 @@
+/* Thanos Snap Cam popup */
+
+:root {
+  --bg: #14091f;
+  --card: #1f1233;
+  --card2: #281744;
+  --line: #3b2663;
+  --txt: #f1e9ff;
+  --dim: #a893c9;
+  --acc: #8b5cf6;
+  --acc2: #7c3aed;
+  --gold: #f5b942;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  width: 360px;
+  background: radial-gradient(120% 90% at 20% 0%, #2a1250 0%, var(--bg) 55%);
+  color: var(--txt);
+  font: 13px/1.45 "Segoe UI", system-ui, sans-serif;
+  padding-bottom: 6px;
+}
+
+header {
+  display: flex; align-items: center; gap: 10px;
+  padding: 14px 14px 10px;
+}
+header img { width: 38px; height: 38px; border-radius: 10px; }
+.title h1 { font-size: 16px; font-weight: 700; letter-spacing: .2px; }
+.status {
+  display: inline-block; margin-top: 2px; font-size: 11px; font-weight: 600;
+  padding: 1px 9px; border-radius: 20px; border: 1px solid transparent;
+}
+.st-idle     { color: var(--dim); border-color: var(--line); }
+.st-armed    { color: var(--ok);  border-color: rgba(52,211,153,.45); background: rgba(52,211,153,.08); }
+.st-gone     { color: var(--gold);border-color: rgba(245,185,66,.5);  background: rgba(245,185,66,.1); }
+.st-off      { color: var(--warn);border-color: rgba(251,191,36,.4); }
+.st-err      { color: var(--danger); border-color: rgba(248,113,113,.4); }
+
+main { padding: 0 12px; }
+
+.card {
+  background: linear-gradient(180deg, var(--card), rgba(31,18,51,.6));
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.row { display: flex; align-items: center; gap: 10px; margin: 7px 0; }
+.grow { flex: 1; min-width: 0; }
+.label { font-weight: 600; font-size: 13px; }
+.label.big { margin-bottom: 6px; color: var(--gold); font-size: 12px; text-transform: uppercase; letter-spacing: .8px; }
+.hint { color: var(--dim); font-size: 11px; margin-top: 1px; }
+.hint.center { text-align: center; margin-top: 8px; }
+.val { color: var(--gold); font-weight: 700; min-width: 36px; text-align: right; }
+
+/* switches */
+.switch { position: relative; width: 40px; height: 22px; flex: none; }
+.switch input { display: none; }
+.switch span {
+  position: absolute; inset: 0; border-radius: 20px; cursor: pointer;
+  background: var(--line); transition: background .18s;
+}
+.switch span::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+  border-radius: 50%; background: #fff; transition: transform .18s;
+}
+.switch input:checked + span { background: var(--acc); }
+.switch input:checked + span::after { transform: translateX(18px); }
+
+/* buttons */
+.btn {
+  border: 0; border-radius: 10px; cursor: pointer; font-weight: 700;
+  padding: 9px 12px; color: #fff; font-size: 13px;
+  transition: transform .08s, filter .15s;
+}
+.btn:active { transform: scale(.97); }
+.btn.snap    { background: linear-gradient(135deg, #a855f7, #6d28d9); flex: 1.2; box-shadow: 0 2px 14px rgba(139,92,246,.4); }
+.btn.restore { background: linear-gradient(135deg, #f5b942, #d97706); color: #241300; flex: 1; }
+.btn.tiny    { padding: 4px 10px; font-size: 11px; background: var(--card2); border: 1px solid var(--line); }
+.btn.danger  { color: var(--danger); border-color: rgba(248,113,113,.4); }
+.btn.wide    { width: 100%; }
+.btn.ghost   { background: transparent; border: 1px solid var(--line); }
+.btn.ghost:hover { border-color: var(--acc); }
+.actions { display: flex; gap: 8px; }
+
+/* inputs */
+select, input[type="color"] {
+  background: var(--card2); color: var(--txt); border: 1px solid var(--line);
+  border-radius: 8px; padding: 5px 8px; font-size: 12px; outline: none;
+}
+select.inline { margin-left: 6px; }
+input[type="color"] { padding: 1px 2px; width: 40px; height: 28px; }
+input[type="range"] { width: 100%; accent-color: var(--acc); margin-top: 4px; }
+.hiddenfile { display: none; }
+
+/* radios */
+.radios { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 4px 0; }
+.radios.col { flex-direction: column; gap: 8px; }
+.radio { display: flex; align-items: center; gap: 7px; cursor: pointer; font-size: 12.5px; }
+.radio input { accent-color: var(--acc); }
+
+/* preview */
+.preview { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.preview img { width: 110px; height: 62px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); }
+.hidden { display: none !important; }
+
+footer {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 8px 14px 4px; color: var(--dim); font-size: 10.5px;
+}
+.toast { color: var(--gold); font-weight: 600; opacity: 0; transition: opacity .2s; }
+.toast.show { opacity: 1; }
