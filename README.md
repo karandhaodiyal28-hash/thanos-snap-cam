@@ -12,6 +12,19 @@ using the standard camera API.
 
 ---
 
+## What's new in v1.2
+
+- **Mirror host video (hide your face):** automatically captures the host/remote
+  participant's video or screen share on the call (`RTCPeerConnection`, DOM/iframe
+  `<video>`, or active `<canvas>`) and outputs it as your camera feed instead of
+  your face. Includes a live video target selector in the popup.
+- **Pick Tab / Window / Screen:** stream any other browser tab, window, or
+  screen directly as your camera feed.
+- **Custom Video upload (Camera & Background):** upload your own video (up to
+  50 MB) to replace your camera feed completely or play as a looping virtual
+  background behind you.
+- **Developer credit & GitHub link** in the extension footer.
+
 ## What's new in v1.1
 
 - **Real-room auto-fill (much better):** the extension now continuously learns

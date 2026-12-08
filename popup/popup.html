@@ -32,6 +32,31 @@
       </div>
     </section>
 
+    <!-- Camera feed source -->
+    <section class="card">
+      <div class="label big">Camera Feed</div>
+      <div class="radios col">
+        <label class="radio"><input type="radio" name="feedMode" value="camera"><span>My camera (normal + snap effects)</span></label>
+        <label class="radio"><input type="radio" name="feedMode" value="mirror"><span>Mirror host video (auto same-tab call)</span></label>
+        <label class="radio"><input type="radio" name="feedMode" value="display"><span>Pick Tab / Screen (other tab or app)</span>
+          <button id="btnPickDisplay" class="btn tiny" type="button">Select&hellip;</button>
+        </label>
+        <label class="radio"><input type="radio" name="feedMode" value="custom-video"><span>My video (replaces my face)</span>
+          <button id="btnPickVideoFeed" class="btn tiny" type="button">Choose&hellip;</button>
+        </label>
+      </div>
+      <div id="mirrorBox" class="subbox hidden">
+        <div class="row">
+          <div class="grow"><div class="label">Target video</div></div>
+          <select id="mirrorTarget">
+            <option value="auto">Auto (largest / host)</option>
+          </select>
+          <button id="btnRefreshVideos" class="btn tiny" type="button" title="Scan videos on this page">&#8635;</button>
+        </div>
+        <div class="hint" id="mirrorHint">Auto-picks the active host video (never your own face)</div>
+      </div>
+    </section>
+
     <!-- Actions -->
     <section class="card">
       <div class="actions">
@@ -107,14 +132,26 @@
           <input type="color" id="bgSolid" class="inline" value="#2a1a4a">
         </label>
         <label class="radio"><input type="radio" name="bgMode" value="custom"><span>My image</span>
-          <button id="btnPick" class="btn tiny">Choose&hellip;</button>
+          <button id="btnPick" class="btn tiny" type="button">Choose&hellip;</button>
+        </label>
+        <label class="radio"><input type="radio" name="bgMode" value="custom-video"><span>My video (background)</span>
+          <button id="btnPickVideoBg" class="btn tiny" type="button">Choose&hellip;</button>
         </label>
       </div>
       <div id="customPreview" class="preview hidden">
         <img id="previewImg" alt="">
-        <button id="btnClearCustom" class="btn tiny danger">Remove</button>
+        <button id="btnClearCustom" class="btn tiny danger" type="button">Remove</button>
+      </div>
+      <div id="videoPreview" class="preview hidden">
+        <video id="previewVideo" muted loop playsinline autoplay></video>
+        <div class="grow">
+          <div class="label clip" id="videoName">Custom video</div>
+          <div class="hint" id="videoMeta">-</div>
+        </div>
+        <button id="btnClearVideo" class="btn tiny danger" type="button">Remove</button>
       </div>
       <input type="file" id="fileInput" accept="image/*" class="hiddenfile">
+      <input type="file" id="videoInput" accept="video/*" class="hiddenfile">
     </section>
 
     <!-- Test page -->
@@ -125,8 +162,19 @@
   </main>
 
   <footer>
-    <span>All processing is 100% on-device &middot; v1.1.0</span>
-    <span id="toast" class="toast"></span>
+    <div class="foot-top">
+      <span>100% on-device &middot; v1.2.0</span>
+      <span id="toast" class="toast"></span>
+    </div>
+    <div class="foot-credit">
+      <span>Developed by <b>Karan Dhaodiyal</b></span>
+      <a class="gh-link" href="https://github.com/karandhaodiyal28-hash" target="_blank" rel="noopener noreferrer" title="Follow me on GitHub">
+        <span>Follow me</span>
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+        </svg>
+      </a>
+    </div>
   </footer>
 
   <script src="popup.js"></script>

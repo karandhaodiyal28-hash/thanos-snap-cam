@@ -29,12 +29,15 @@
   const DEFAULT_CFG = {
     enabled: true,
     sitePrefs: {},
+    feedMode: 'camera',
+    mirrorTarget: 'auto',
     snapDetect: true,
     sensitivity: 'medium',
     bgMode: 'none',
     bgPreset: 'space',
     bgSolid: '#2a1a4a',
     bgCustom: '',
+    customVideoVersion: 0,
     effectMode: 'dust',
     dissolveMs: 2400,
     particles: 'high',
@@ -63,6 +66,39 @@
   let rafStarted = false;
   let bgImg = null;       // Image for preset/custom background
   let bgImgKey = '';
+
+  // Self-stream tracking (so Mirror mode never captures our own preview video).
+  const selfStreams = new WeakSet();
+  const selfTrackIds = new Set();
+  const selfVideos = new WeakSet();
+  const selfCanvases = new WeakSet();
+  const trackedMediaEls = new Set();
+  const rtcRemoteVideos = new Map(); // track.id -> { track, stream, video, createdAt }
+  const vidIds = new WeakMap();
+  let vidSeq = 0;
+  let cachedMirrorEl = null;
+  let lastMirrorScan = 0;
+
+  // Display capture state (Pick Tab / Window / Screen).
+  let displayStream = null;
+  let displayVideo = null;
+  let displayPickerEl = null;
+
+  // Taint-safety check canvas (1x1) so cross-origin media never taints out.captureStream.
+  let taintCanvas = null;
+  let taintCtx = null;
+  const cleanSrcCache = new Set();
+  const taintedSrcCache = new Set();
+  const taintedEls = new WeakSet();
+
+  // Custom video playback state (loaded via extension iframe).
+  let loadedVideoVer = 0;
+  let requestedVideoVer = 0;
+  let customVidEl = null;
+  let customVidUrl = null;
+  let customVidReady = false;
+  let customVidFallback = false;
+  let customVidBmp = null;
 
   /* ------------------------------------------------------------------ */
   /* Small utils                                                         */
@@ -95,7 +131,10 @@
     if (d.frameUrl) frameUrl = d.frameUrl;
     if (!bgImgKey || bgImgKey !== bgKey()) loadBgImage();
     syncCfgToFrame();
+    syncCustomVideoState();
     syncSnapDetect();
+    if (cfg.feedMode !== 'display') hideDisplayPicker();
+    else if (effEnabled() && pipes.size > 0 && !getDisplayVideoSource()) showDisplayPicker();
   });
 
   function bgKey() {
@@ -176,10 +215,22 @@
       } else if (d.t === 'ready') {
         iframeReady = true;
         syncCfgToFrame();
+        syncCustomVideoState();
       } else if (d.t === 'mask') {
         if (gMask) { try { gMask.close(); } catch (e2) {} }
         gMask = d.bmp;
         gMaskTs = performance.now();
+      } else if (d.t === 'custom-video-buf') {
+        onCustomVideoBuf(d.buf, d.mime, d.version);
+      } else if (d.t === 'custom-video-empty') {
+        clearCustomVideo();
+        loadedVideoVer = d.version || 0;
+        requestedVideoVer = 0;
+      } else if (d.t === 'custom-video-frame') {
+        if (customVidBmp) { try { customVidBmp.close(); } catch (e2) {} }
+        customVidBmp = d.bmp;
+      } else if (d.t === 'custom-video-err') {
+        requestedVideoVer = 0;
       }
     });
     return iframe;
@@ -195,6 +246,551 @@
   function syncCfgToFrame() {
     if (!iframeReady) return;
     sendToFrame({ t: 'init', cfg: { segOn: effEnabled() } });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Custom video loader & player                                        */
+  /* ------------------------------------------------------------------ */
+
+  function needsCustomVideo() {
+    return effEnabled() && pipes.size > 0 &&
+      (cfg.feedMode === 'custom-video' || (cfg.feedMode === 'camera' && cfg.bgMode === 'custom-video'));
+  }
+
+  function clearCustomVideo() {
+    if (customVidFallback) {
+      customVidFallback = false;
+      sendToFrame({ t: 'custom-video-fallback', on: false });
+    }
+    if (customVidBmp) { try { customVidBmp.close(); } catch (e) {} customVidBmp = null; }
+    if (customVidEl) {
+      try { customVidEl.pause(); customVidEl.removeAttribute('src'); customVidEl.load(); } catch (e) {}
+      customVidEl = null;
+    }
+    if (customVidUrl) { try { URL.revokeObjectURL(customVidUrl); } catch (e) {} customVidUrl = null; }
+    customVidReady = false;
+  }
+
+  function syncCustomVideoState() {
+    const ver = cfg.customVideoVersion || 0;
+    if (!ver) {
+      if (loadedVideoVer || customVidEl || customVidFallback) clearCustomVideo();
+      loadedVideoVer = 0;
+      requestedVideoVer = 0;
+      return;
+    }
+    if (!needsCustomVideo()) {
+      if (customVidEl && !customVidEl.paused) { try { customVidEl.pause(); } catch (e) {} }
+      if (customVidFallback) {
+        customVidFallback = false;
+        sendToFrame({ t: 'custom-video-fallback', on: false });
+      }
+      return;
+    }
+    ensureIframe();
+    if (ver !== loadedVideoVer && ver !== requestedVideoVer && iframeReady) {
+      requestedVideoVer = ver;
+      sendToFrame({ t: 'get-custom-video', version: ver });
+      return;
+    }
+    if (customVidEl && customVidEl.paused && !customVidFallback) {
+      try { customVidEl.play().catch(() => {}); } catch (e) {}
+    }
+  }
+
+  function onCustomVideoBuf(buf, mime, version) {
+    clearCustomVideo();
+    loadedVideoVer = version || (cfg.customVideoVersion || 1);
+    requestedVideoVer = 0;
+    if (!buf) return;
+    try {
+      const blob = new Blob([buf], { type: mime || 'video/mp4' });
+      const url = URL.createObjectURL(blob);
+      const v = document.createElement('video');
+      v.muted = true;
+      v.loop = true;
+      v.playsInline = true;
+      v.autoplay = true;
+      selfVideos.add(v);
+
+      let settled = false;
+      const triggerFallback = () => {
+        if (settled) return;
+        settled = true;
+        customVidReady = false;
+        if (customVidEl === v) {
+          try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
+          customVidEl = null;
+        }
+        if (customVidUrl === url) { try { URL.revokeObjectURL(url); } catch (e) {} customVidUrl = null; }
+        customVidFallback = true;
+        sendToFrame({ t: 'custom-video-fallback', on: true });
+      };
+
+      const to = setTimeout(() => {
+        if (!customVidReady) triggerFallback();
+      }, 2000);
+
+      v.addEventListener('error', () => { clearTimeout(to); triggerFallback(); }, { once: true });
+      v.addEventListener('canplay', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(to);
+        customVidReady = true;
+        try { v.play().catch(() => {}); } catch (e) {}
+      }, { once: true });
+
+      customVidUrl = url;
+      customVidEl = v;
+      v.src = url;
+      try { v.play().catch(() => {}); } catch (e) {}
+    } catch (e) {
+      customVidFallback = true;
+      sendToFrame({ t: 'custom-video-fallback', on: true });
+    }
+  }
+
+  function getCustomVideoSource() {
+    if (customVidFallback) return customVidBmp || null;
+    if (customVidEl && customVidEl.readyState >= 2 && customVidEl.videoWidth > 0) {
+      if (customVidEl.paused) { try { customVidEl.play().catch(() => {}); } catch (e) {} }
+      return customVidEl;
+    }
+    return null;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Early hooks: HTMLMediaElement.srcObject + RTCPeerConnection         */
+  /* ------------------------------------------------------------------ */
+
+  try {
+    const desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
+    if (desc && desc.set && desc.get && !HTMLMediaElement.prototype.__thanosSrcObj) {
+      Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get: function () { return desc.get.call(this); },
+        set: function (val) {
+          if (this && this.tagName === 'VIDEO' && !selfVideos.has(this)) {
+            if (val) trackedMediaEls.add(this);
+            else trackedMediaEls.delete(this);
+          }
+          return desc.set.call(this, val);
+        }
+      });
+      Object.defineProperty(HTMLMediaElement.prototype, '__thanosSrcObj', { value: true });
+    }
+  } catch (e) {}
+
+  function registerRemoteTrack(track) {
+    if (!track || track.kind !== 'video') return;
+    if (selfTrackIds.has(track.id)) return;
+    if (rtcRemoteVideos.has(track.id)) return;
+    try {
+      const ms = new MediaStream([track]);
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.autoplay = true;
+      selfVideos.add(v);
+      v.srcObject = ms;
+      try { v.play().catch(() => {}); } catch (e) {}
+
+      const entry = { track, stream: ms, video: v, createdAt: performance.now() };
+      rtcRemoteVideos.set(track.id, entry);
+
+      const cleanup = () => {
+        rtcRemoteVideos.delete(track.id);
+        try { v.pause(); v.srcObject = null; } catch (e) {}
+      };
+      track.addEventListener('ended', cleanup, { once: true });
+    } catch (e) {}
+  }
+
+  try {
+    const OrigRTC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    if (OrigRTC && !OrigRTC.__thanosPatched) {
+      const PatchedRTC = function (...args) {
+        const pc = new OrigRTC(...args);
+        try {
+          pc.addEventListener('track', (ev) => {
+            if (ev && ev.track) registerRemoteTrack(ev.track);
+          });
+        } catch (e) {}
+        return pc;
+      };
+      PatchedRTC.prototype = OrigRTC.prototype;
+      Object.setPrototypeOf(PatchedRTC, OrigRTC);
+      try { Object.defineProperty(PatchedRTC, '__thanosPatched', { value: true }); } catch (e) {}
+      if (window.RTCPeerConnection) window.RTCPeerConnection = PatchedRTC;
+      if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = PatchedRTC;
+    }
+  } catch (e) {}
+
+  /* ------------------------------------------------------------------ */
+  /* DOM, iframe, WebRTC & canvas scanner + host mirror picker           */
+  /* ------------------------------------------------------------------ */
+
+  function getVideoId(v) {
+    let id = vidIds.get(v);
+    if (!id) { id = 'v' + (++vidSeq); vidIds.set(v, id); }
+    return id;
+  }
+
+  function trackSelfTrack(t) {
+    if (!t || !t.id) return;
+    selfTrackIds.add(t.id);
+    if (typeof t.clone === 'function' && !t.__thanosCloneWrapped) {
+      const origClone = t.clone.bind(t);
+      t.clone = function () {
+        const cloned = origClone();
+        trackSelfTrack(cloned);
+        return cloned;
+      };
+      try { Object.defineProperty(t, '__thanosCloneWrapped', { value: true }); } catch (e) {}
+    }
+  }
+
+  function isSelfVideo(v) {
+    if (!v) return true;
+    if (selfVideos.has(v)) return true;
+    if (iframe && iframe.contains(v)) return true;
+    try {
+      const so = v.srcObject;
+      if (so) {
+        if (selfStreams.has(so)) return true;
+        if (typeof so.getVideoTracks === 'function') {
+          const tracks = so.getVideoTracks();
+          for (let i = 0; i < tracks.length; i++) {
+            if (selfTrackIds.has(tracks[i].id)) return true;
+            if (tracks[i].label && tracks[i].label.indexOf('ThanosCam (') === 0) return true;
+          }
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function isDrawableClean(el) {
+    if (!el) return false;
+    if (taintedEls.has(el)) return false;
+    if (el.tagName === 'VIDEO' && el.srcObject) return true;
+    if (el.tagName === 'VIDEO' && el.currentSrc) {
+      if (cleanSrcCache.has(el.currentSrc)) return true;
+      if (taintedSrcCache.has(el.currentSrc)) return false;
+    }
+    try {
+      if (!taintCanvas) {
+        taintCanvas = document.createElement('canvas');
+        taintCanvas.width = 1; taintCanvas.height = 1;
+        selfCanvases.add(taintCanvas);
+        taintCtx = taintCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      taintCtx.clearRect(0, 0, 1, 1);
+      taintCtx.drawImage(el, 0, 0, 1, 1);
+      taintCtx.getImageData(0, 0, 1, 1);
+      if (el.tagName === 'VIDEO' && el.currentSrc) cleanSrcCache.add(el.currentSrc);
+      return true;
+    } catch (e) {
+      taintedEls.add(el);
+      if (el.tagName === 'VIDEO' && el.currentSrc) taintedSrcCache.add(el.currentSrc);
+      return false;
+    }
+  }
+
+  function collectElements(root, vidsOut, canvasesOut, seenRoots) {
+    if (!root || seenRoots.has(root)) return;
+    seenRoots.add(root);
+    try {
+      const els = root.querySelectorAll('*');
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        if (el.tagName === 'VIDEO') vidsOut.push(el);
+        else if (el.tagName === 'CANVAS') canvasesOut.push(el);
+        else if (el.tagName === 'IFRAME' && el !== iframe) {
+          try { if (el.contentDocument) collectElements(el.contentDocument, vidsOut, canvasesOut, seenRoots); } catch (e) {}
+        }
+        if (el.shadowRoot) collectElements(el.shadowRoot, vidsOut, canvasesOut, seenRoots);
+      }
+    } catch (e) {}
+  }
+
+  function describeSource(el, idx, prefix) {
+    const aria = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '';
+    const vw = el.videoWidth || el.width || 0;
+    const vh = el.videoHeight || el.height || 0;
+    const res = vw && vh ? (vw + '×' + vh) : 'no signal';
+    return aria ? (aria.slice(0, 26) + ' (' + res + ')') : (prefix + ' #' + (idx + 1) + ' (' + res + ')');
+  }
+
+  function getTrackIdsOf(v) {
+    const ids = [];
+    try {
+      const so = v && v.srcObject;
+      if (so && typeof so.getVideoTracks === 'function') {
+        const tr = so.getVideoTracks();
+        for (let i = 0; i < tr.length; i++) if (tr[i].id) ids.push(tr[i].id);
+      }
+    } catch (e) {}
+    return ids;
+  }
+
+  function scanVideos() {
+    const domVids = [];
+    const domCanvases = [];
+    const seenRoots = new Set();
+    let rootDoc = document;
+    try { if (window.top && window.top.document) rootDoc = window.top.document; } catch (e) {}
+    collectElements(rootDoc, domVids, domCanvases, seenRoots);
+    if (rootDoc !== document) collectElements(document, domVids, domCanvases, seenRoots);
+
+    const seenEls = new Set();
+    const list = [];
+    const visibleTrackIds = new Set();
+
+    const pushVideo = (v, isOffDom, extraLabel, createdAt) => {
+      if (!v || seenEls.has(v)) return;
+      seenEls.add(v);
+      const isSelf = !extraLabel && isSelfVideo(v);
+      const vw = v.videoWidth || 0;
+      const vh = v.videoHeight || 0;
+      const ready = v.readyState >= 2 && vw >= 32 && vh >= 32 && !v.ended && isDrawableClean(v);
+      let rw = 0, rh = 0, visible = false;
+      if (!isOffDom && v.isConnected) {
+        try {
+          const r = v.getBoundingClientRect();
+          rw = Math.round(r.width);
+          rh = Math.round(r.height);
+          visible = rw > 8 && rh > 8 && r.bottom > 0 && r.right > 0;
+        } catch (e) {}
+      }
+      const playing = ready && !v.paused;
+      const area = visible ? (rw * rh) : (vw * vh * 0.25);
+      if (!isSelf && ready && visible) {
+        getTrackIdsOf(v).forEach((tid) => visibleTrackIds.add(tid));
+      }
+      list.push({
+        id: getVideoId(v),
+        el: v,
+        kind: extraLabel ? 'webrtc' : 'video',
+        isSelf,
+        ready,
+        playing,
+        visible,
+        vw, vh, rw, rh,
+        area,
+        createdAt: createdAt || 0,
+        label: extraLabel || describeSource(v, list.length, 'Video')
+      });
+    };
+
+    for (let i = 0; i < domVids.length; i++) {
+      const v = domVids[i];
+      if (selfVideos.has(v) || (iframe && iframe.contains(v))) continue;
+      pushVideo(v, false, null, 0);
+    }
+
+    for (const v of trackedMediaEls) {
+      if (selfVideos.has(v)) continue;
+      if (!v.srcObject) { trackedMediaEls.delete(v); continue; }
+      pushVideo(v, !v.isConnected, null, 0);
+    }
+
+    let rtcIdx = 0;
+    for (const [tid, entry] of rtcRemoteVideos.entries()) {
+      if (entry.track.readyState === 'ended') { rtcRemoteVideos.delete(tid); continue; }
+      if (visibleTrackIds.has(tid)) continue; // already visible as a DOM <video>
+      rtcIdx++;
+      const v = entry.video;
+      if (v.paused) { try { v.play().catch(() => {}); } catch (e) {} }
+      const vw = v.videoWidth || 0;
+      const vh = v.videoHeight || 0;
+      const res = vw && vh ? (vw + '×' + vh) : 'connecting';
+      const hint = entry.track.contentHint === 'detail' || vw >= 1280 ? 'Screen/Host' : 'Remote Stream';
+      pushVideo(v, true, hint + ' #' + rtcIdx + ' (' + res + ')', entry.createdAt);
+    }
+
+    // Fallback: large active <canvas> elements (e.g., Zoom Web WASM renderer)
+    let cIdx = 0;
+    for (let i = 0; i < domCanvases.length; i++) {
+      const c = domCanvases[i];
+      if (selfCanvases.has(c) || seenEls.has(c)) continue;
+      if (c.width < 160 || c.height < 120) continue;
+      let rw = 0, rh = 0, visible = false;
+      try {
+        const r = c.getBoundingClientRect();
+        rw = Math.round(r.width);
+        rh = Math.round(r.height);
+        visible = rw >= 120 && rh >= 80 && r.bottom > 0 && r.right > 0;
+      } catch (e) {}
+      if (!visible) continue;
+      if (!isDrawableClean(c)) continue;
+      cIdx++;
+      list.push({
+        id: getVideoId(c),
+        el: c,
+        kind: 'canvas',
+        isSelf: false,
+        ready: true,
+        playing: true,
+        visible: true,
+        vw: c.width, vh: c.height, rw, rh,
+        area: rw * rh,
+        createdAt: 0,
+        label: describeSource(c, cIdx - 1, 'Canvas')
+      });
+    }
+
+    return list;
+  }
+
+  window.addEventListener('thanos-query-videos', (e) => {
+    const reqId = e && e.detail && e.detail.reqId;
+    const scanned = scanVideos();
+    const videos = scanned.map((x) => ({
+      id: x.id,
+      label: x.label,
+      vw: x.vw,
+      vh: x.vh,
+      rw: x.rw,
+      rh: x.rh,
+      playing: x.playing,
+      ready: x.ready,
+      isSelf: x.isSelf
+    }));
+    try {
+      window.dispatchEvent(new CustomEvent('thanos-videos-reply', {
+        detail: { reqId, armed: pipes.size > 0, videos }
+      }));
+    } catch (err) {}
+  });
+
+  function isMirrorSourceAlive(el) {
+    if (!el) return false;
+    if (el.tagName === 'CANVAS') return el.isConnected && el.width >= 160 && el.height >= 120;
+    if (!selfVideos.has(el) && isSelfVideo(el)) return false;
+    return el.readyState >= 2 && el.videoWidth >= 32 && !el.ended;
+  }
+
+  function pickMirrorVideo(now) {
+    if (now - lastMirrorScan < 250 && cachedMirrorEl && isMirrorSourceAlive(cachedMirrorEl)) {
+      if (!cfg.mirrorTarget || cfg.mirrorTarget === 'auto' || getVideoId(cachedMirrorEl) === cfg.mirrorTarget) {
+        return cachedMirrorEl;
+      }
+    }
+    lastMirrorScan = now;
+    const list = scanVideos();
+    const target = cfg.mirrorTarget || 'auto';
+    if (target !== 'auto') {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].id === target && !list[i].isSelf && list[i].ready) {
+          cachedMirrorEl = list[i].el;
+          return cachedMirrorEl;
+        }
+      }
+      cachedMirrorEl = null;
+      return null;
+    }
+    let best = null;
+    let bestScore = -1;
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (it.isSelf || !it.ready) continue;
+      const isVid = it.kind !== 'canvas' ? 1 : 0;
+      const score = (isVid * 1e11) + (it.playing ? 1e9 : 0) + (it.visible ? 1e6 : 0) + it.area + (it.createdAt * 0.001);
+      if (score > bestScore) { bestScore = score; best = it.el; }
+    }
+    cachedMirrorEl = best;
+    return best;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Display / Tab / Screen capture (for cross-tab or protected streams) */
+  /* ------------------------------------------------------------------ */
+
+  function stopDisplayCapture() {
+    if (displayStream) {
+      try { displayStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      displayStream = null;
+    }
+    if (displayVideo) {
+      try { displayVideo.pause(); displayVideo.srcObject = null; } catch (e) {}
+      displayVideo = null;
+    }
+  }
+
+  function hideDisplayPicker() {
+    if (displayPickerEl) {
+      try { displayPickerEl.remove(); } catch (e) {}
+      displayPickerEl = null;
+    }
+  }
+
+  async function startDisplayCapture() {
+    hideDisplayPicker();
+    if (!md || !md.getDisplayMedia) return false;
+    try {
+      const s = await md.getDisplayMedia({
+        video: { frameRate: 30 },
+        audio: false
+      });
+      stopDisplayCapture();
+      const tr = s.getVideoTracks()[0];
+      if (!tr) { s.getTracks().forEach((t) => t.stop()); return false; }
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.autoplay = true;
+      selfVideos.add(v);
+      v.srcObject = s;
+      try { await v.play(); } catch (e) {}
+      displayStream = s;
+      displayVideo = v;
+      tr.addEventListener('ended', () => {
+        if (displayStream === s) stopDisplayCapture();
+      }, { once: true });
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function showDisplayPicker() {
+    if (displayPickerEl) return;
+    try {
+      const bar = document.createElement('div');
+      bar.setAttribute('data-thanos-ui', '1');
+      bar.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);' +
+        'z-index:2147483647;display:flex;align-items:center;gap:10px;padding:10px 14px;' +
+        'background:linear-gradient(135deg,#1f1233,#2e1654);color:#f1e9ff;' +
+        'border:1px solid #8b5cf6;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.55);' +
+        'font:600 13px/1.3 "Segoe UI",system-ui,sans-serif;';
+      const txt = document.createElement('span');
+      txt.textContent = 'Thanos Snap Cam: Select Host Tab / Window / Screen';
+      const btnPick = document.createElement('button');
+      btnPick.textContent = 'Choose Screen / Tab';
+      btnPick.style.cssText = 'border:0;border-radius:8px;padding:6px 12px;cursor:pointer;' +
+        'background:linear-gradient(135deg,#a855f7,#6d28d9);color:#fff;font-weight:700;font-size:12px;';
+      btnPick.onclick = () => { startDisplayCapture(); };
+      const btnClose = document.createElement('button');
+      btnClose.textContent = '✕';
+      btnClose.style.cssText = 'border:1px solid #5b3b96;border-radius:8px;padding:5px 9px;cursor:pointer;' +
+        'background:transparent;color:#d8ccf0;font-size:12px;';
+      btnClose.onclick = () => { hideDisplayPicker(); };
+      bar.appendChild(txt);
+      bar.appendChild(btnPick);
+      bar.appendChild(btnClose);
+      (document.body || document.documentElement).appendChild(bar);
+      displayPickerEl = bar;
+    } catch (e) {}
+  }
+
+  function getDisplayVideoSource() {
+    if (displayVideo && displayVideo.readyState >= 2 && displayVideo.videoWidth > 0) {
+      if (displayVideo.paused) { try { displayVideo.play().catch(() => {}); } catch (e) {} }
+      return displayVideo;
+    }
+    return null;
   }
 
   /* ------------------------------------------------------------------ */
@@ -235,6 +831,27 @@
   } catch (e) {}
 
   try { md.getUserMedia = getUserMedia; } catch (e) { return; }
+  try {
+    if (window.MediaDevices && window.MediaDevices.prototype && window.MediaDevices.prototype.getUserMedia) {
+      const protoGUM = window.MediaDevices.prototype.getUserMedia;
+      if (!protoGUM.__thanosPatched) {
+        const wrappedProtoGUM = function (constraints) {
+          if (this === md) return getUserMedia(constraints);
+          return protoGUM.call(this, constraints).then((stream) => {
+            try {
+              if (!stream) return stream;
+              const wantsVideo = !!(constraints && constraints.video) &&
+                stream.getVideoTracks && stream.getVideoTracks().length > 0;
+              if (!wantsVideo || !effEnabled()) return stream;
+              return wrapStream(stream);
+            } catch (e) { return stream; }
+          });
+        };
+        try { Object.defineProperty(wrappedProtoGUM, '__thanosPatched', { value: true }); } catch (e) {}
+        window.MediaDevices.prototype.getUserMedia = wrappedProtoGUM;
+      }
+    }
+  } catch (e) {}
 
   /* ------------------------------------------------------------------ */
   /* Pipeline creation                                                   */
@@ -258,6 +875,7 @@
     video.playsInline = true;
     video.autoplay = true;
     video.srcObject = stream;
+    selfVideos.add(video);
 
     // Start as fast as the camera allows (1.5s safety cap, was 2.5s).
     await new Promise((resolve) => {
@@ -303,6 +921,7 @@
     const sendH = Math.max(2, Math.round(320 * H / W / 2) * 2);
     const sendC = makeCanvas(sendW, sendH); // downscaled segmentation feed
     const sample = makeCanvas(64, 36);  // tiny frame for dust tinting
+    [out, work, person, roomOut, blurCache, model, mSmall, mMask, sendC, sample].forEach((c) => selfCanvases.add(c));
 
     const pipe = {
       video, out, work, person, roomOut, blurCache,
@@ -328,12 +947,24 @@
 
     pipes.add(pipe);
     startRaf();
+    syncCustomVideoState();
 
     const outStream = out.captureStream(fps);
     try { stream.getAudioTracks().forEach((t) => outStream.addTrack(t)); } catch (e) {}
 
     const newStream = new MediaStream(outStream.getTracks());
     const outTrack = newStream.getVideoTracks()[0];
+    selfStreams.add(newStream);
+    trackSelfTrack(outTrack);
+    if (typeof newStream.clone === 'function') {
+      const origStreamClone = newStream.clone.bind(newStream);
+      newStream.clone = function () {
+        const c = origStreamClone();
+        selfStreams.add(c);
+        try { c.getVideoTracks().forEach(trackSelfTrack); } catch (e) {}
+        return c;
+      };
+    }
 
     // Propagate stop() to the source track & tear the pipeline down.
     const origStop = outTrack.stop.bind(outTrack);
@@ -360,7 +991,13 @@
     } catch (e) {}
 
     syncSnapDetect();
-    report('armed');
+    report(
+      cfg.feedMode === 'mirror' ? 'mirror-wait'
+        : cfg.feedMode === 'display' ? (getDisplayVideoSource() ? 'displaying' : 'display-wait')
+        : cfg.feedMode === 'custom-video' ? 'custom-vid'
+        : 'armed'
+    );
+    if (cfg.feedMode === 'display' && !getDisplayVideoSource()) showDisplayPicker();
     return newStream;
   }
 
@@ -369,11 +1006,14 @@
     pipe.dead = true;
     pipes.delete(pipe);
     try { pipe.video.srcObject = null; } catch (e) {}
+    syncCustomVideoState();
     if (pipes.size === 0) {
       persona.mode = 'visible';
       persona.cells = null;
       particles.length = 0;
       stopSnapDetect();
+      stopDisplayCapture();
+      hideDisplayPicker();
       report('off');
     }
   }
@@ -414,7 +1054,7 @@
       if (now - persona.since >= 1100) {
         persona.mode = 'visible';
         persona.cells = null;
-        report('armed');
+        if (cfg.feedMode === 'camera') report('armed');
       }
     }
 
@@ -436,9 +1076,81 @@
 
     // Bypass: extension or site disabled -> raw passthrough, zero processing.
     if (!on) {
+      report('off');
       try { pipe.octx.drawImage(pipe.video, 0, 0, W, H); } catch (e) {}
       return;
     }
+
+    // Alternate feed modes: Mirror host video, Display/Tab capture, or Custom video (never show user's face).
+    if (cfg.feedMode === 'mirror' || cfg.feedMode === 'display' || cfg.feedMode === 'custom-video') {
+      const isMirror = cfg.feedMode === 'mirror';
+      const isDisplay = cfg.feedMode === 'display';
+      const fg = isMirror ? pickMirrorVideo(now)
+        : isDisplay ? getDisplayVideoSource()
+        : getCustomVideoSource();
+      if (mode === 'visible') {
+        report(
+          isMirror ? (fg ? 'mirroring' : 'mirror-wait')
+            : isDisplay ? (fg ? 'displaying' : 'display-wait')
+            : 'custom-vid'
+        );
+        if (fg) {
+          try { drawContain(pipe.octx, fg, W, H); } catch (e) {
+            pipe.octx.fillStyle = '#0b0616';
+            pipe.octx.fillRect(0, 0, W, H);
+          }
+        } else {
+          pipe.octx.fillStyle = '#0b0616';
+          pipe.octx.fillRect(0, 0, W, H);
+        }
+        drawParticlesTo(pipe.octx);
+        return;
+      }
+
+      if (mode === 'gone') {
+        drawBase(pipe, now);
+        drawParticlesTo(pipe.octx);
+        return;
+      }
+
+      // Dissolving / materializing with mirror or custom video foreground.
+      if (fg) {
+        try { drawContain(pipe.wctx, fg, W, H); } catch (e) {
+          pipe.wctx.fillStyle = '#0b0616';
+          pipe.wctx.fillRect(0, 0, W, H);
+        }
+      } else {
+        pipe.wctx.fillStyle = '#0b0616';
+        pipe.wctx.fillRect(0, 0, W, H);
+      }
+
+      drawBase(pipe, now);
+      const p = pipe.pctx;
+      p.globalCompositeOperation = 'source-over';
+      p.clearRect(0, 0, W, H);
+      p.drawImage(pipe.work, 0, 0);
+
+      let alpha = 1;
+      if (mode === 'dissolving') {
+        const dur = cfg.effectMode === 'fade' ? Math.min(900, cfg.dissolveMs) : cfg.dissolveMs;
+        const T = clamp((now - persona.since) / Math.max(300, dur), 0, 1);
+        if (cfg.effectMode === 'fade') alpha = 1 - T;
+        else applyCellDissolve(pipe, T, now);
+      } else if (mode === 'materializing') {
+        const T = clamp((now - persona.since) / 1100, 0, 1);
+        alpha = T;
+        spawnSparkles(T);
+      }
+
+      pipe.octx.save();
+      pipe.octx.globalAlpha = clamp(alpha, 0, 1);
+      pipe.octx.drawImage(pipe.person, 0, 0);
+      pipe.octx.restore();
+      drawParticlesTo(pipe.octx);
+      return;
+    }
+
+    if (mode === 'visible') report('armed');
 
     // Feed the segmentation engine (downscaled + throttled to ~15 fps).
     maybeSendFrame(pipe, now);
@@ -527,6 +1239,26 @@
       }
       return;
     }
+    if (cfg.bgMode === 'custom-video') {
+      const vid = getCustomVideoSource();
+      if (vid) {
+        try { drawCover(o, vid, W, H); } catch (e) {
+          o.fillStyle = '#160b28';
+          o.fillRect(0, 0, W, H);
+        }
+      } else {
+        o.fillStyle = '#160b28';
+        o.fillRect(0, 0, W, H);
+      }
+      return;
+    }
+
+    // Never touch pipe.work (real camera) when feedMode is mirror or custom-video.
+    if (cfg.feedMode !== 'camera') {
+      o.fillStyle = '#0b0616';
+      o.fillRect(0, 0, W, H);
+      return;
+    }
 
     // 'none' | 'blur'
     if (pipe.erReady) {
@@ -559,11 +1291,21 @@
   }
 
   function drawCover(ctx, img, W, H) {
-    const iw = img.width || img.videoWidth || 16;
-    const ih = img.height || img.videoHeight || 9;
+    const iw = img.videoWidth || img.width || 16;
+    const ih = img.videoHeight || img.height || 9;
     const s = Math.max(W / iw, H / ih);
     const dw = iw * s, dh = ih * s;
     ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  }
+
+  function drawContain(ctx, src, W, H) {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, W, H);
+    const sw = src.videoWidth || src.width || 16;
+    const sh = src.videoHeight || src.height || 9;
+    const s = Math.min(W / sw, H / sh);
+    const dw = sw * s, dh = sh * s;
+    ctx.drawImage(src, (W - dw) / 2, (H - dh) / 2, dw, dh);
   }
 
   /* ------------------------------------------------------------------ */
@@ -868,12 +1610,14 @@
     if (a === 'snap') startDissolve();
     else if (a === 'restore') startMaterialize();
     else if (a === 'toggle') toggleSnap();
+    else if (a === 'pick-display') showDisplayPicker();
   });
 
   window.__THANOS_API__ = {
     snap: startDissolve,
     restore: startMaterialize,
     toggle: toggleSnap,
+    pickDisplay: startDisplayCapture,
     state: () => persona.mode,
     cfg: () => Object.assign({}, cfg)
   };

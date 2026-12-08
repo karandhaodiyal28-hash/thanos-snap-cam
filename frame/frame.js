@@ -36,6 +36,10 @@
       if (latest && latest !== inFlight && latest !== lastSent) closeBmp(latest);
       latest = d.bmp;
       pump();
+    } else if (d.t === 'get-custom-video') {
+      sendCustomVideo(d.version);
+    } else if (d.t === 'custom-video-fallback') {
+      setFallbackPlayback(!!d.on);
     }
   });
 
@@ -96,6 +100,80 @@
       createImageBitmap(MC).then((mb) => {
         post({ t: 'mask', bmp: mb }, [mb]);
       }).catch(() => {});
+    } catch (e) {}
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Custom video loader + CSP fallback player                          */
+  /* ------------------------------------------------------------------ */
+
+  let fbVideo = null;
+  let fbUrl = null;
+  let fbTimer = 0;
+  let fbBusy = false;
+
+  async function sendCustomVideo(reqVersion) {
+    stopFallbackPlayback();
+    try {
+      chrome.storage.local.get(['customVideoData', 'customVideoMeta', 'customVideoVersion'], async (s) => {
+        const ver = s.customVideoVersion || 0;
+        if (!s.customVideoData) {
+          stopFallbackPlayback();
+          post({ t: 'custom-video-empty', version: ver });
+          return;
+        }
+        try {
+          const res = await fetch(s.customVideoData);
+          const buf = await res.arrayBuffer();
+          const meta = s.customVideoMeta || {};
+          const mime = meta.type || 'video/mp4';
+          post({ t: 'custom-video-buf', buf, mime, version: ver || reqVersion || 1 }, [buf]);
+        } catch (err) {
+          post({ t: 'custom-video-err', msg: String(err && err.message || err) });
+        }
+      });
+    } catch (e) {
+      post({ t: 'custom-video-err', msg: 'storage unavailable' });
+    }
+  }
+
+  function stopFallbackPlayback() {
+    if (fbTimer) { clearInterval(fbTimer); fbTimer = 0; }
+    if (fbVideo) {
+      try { fbVideo.pause(); fbVideo.removeAttribute('src'); fbVideo.load(); } catch (e) {}
+      fbVideo = null;
+    }
+    if (fbUrl) { try { URL.revokeObjectURL(fbUrl); } catch (e) {} fbUrl = null; }
+    fbBusy = false;
+  }
+
+  function setFallbackPlayback(on) {
+    if (!on) { stopFallbackPlayback(); return; }
+    if (fbVideo && fbTimer) return;
+    try {
+      chrome.storage.local.get(['customVideoData', 'customVideoMeta'], async (s) => {
+        if (!s.customVideoData) return;
+        stopFallbackPlayback();
+        const res = await fetch(s.customVideoData);
+        const blob = await res.blob();
+        fbUrl = URL.createObjectURL(blob);
+        const v = document.createElement('video');
+        v.muted = true;
+        v.loop = true;
+        v.playsInline = true;
+        v.autoplay = true;
+        v.src = fbUrl;
+        fbVideo = v;
+        try { await v.play(); } catch (e) {}
+        fbTimer = setInterval(() => {
+          if (!fbVideo || fbBusy || fbVideo.readyState < 2 || !fbVideo.videoWidth) return;
+          fbBusy = true;
+          createImageBitmap(fbVideo).then((bmp) => {
+            fbBusy = false;
+            post({ t: 'custom-video-frame', bmp }, [bmp]);
+          }).catch(() => { fbBusy = false; });
+        }, 33);
+      });
     } catch (e) {}
   }
 

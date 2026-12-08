@@ -8,8 +8,10 @@
   try { Object.defineProperty(window, '__thanosBridgeLoaded', { value: true }); } catch (e) { return; }
 
   const KEYS = [
-    'enabled', 'sitePrefs', 'snapDetect', 'sensitivity', 'bgMode', 'bgPreset',
-    'bgSolid', 'bgCustom', 'effectMode', 'dissolveMs', 'particles',
+    'enabled', 'sitePrefs', 'feedMode', 'mirrorTarget',
+    'snapDetect', 'sensitivity', 'bgMode', 'bgPreset',
+    'bgSolid', 'bgCustom', 'customVideoVersion',
+    'effectMode', 'dissolveMs', 'particles',
     'autoRestoreMin', 'fps'
   ];
 
@@ -44,8 +46,34 @@
     if (m && m.t === 'thanos-cmd') {
       try { window.dispatchEvent(new CustomEvent('thanos-cmd', { detail: String(m.action) })); } catch (e) {}
       if (resp) resp({ ok: true });
+      return false;
     } else if (m && m.t === 'thanos-ping') {
       if (resp) resp({ ok: true, bridge: true });
+      return false;
+    } else if (m && m.t === 'thanos-get-videos') {
+      let videos = [];
+      let armed = false;
+      const reqId = Math.random().toString(36).slice(2);
+      const onReply = (e) => {
+        const d = e.detail;
+        if (!d || d.reqId !== reqId) return;
+        videos = Array.isArray(d.videos) ? d.videos : [];
+        armed = !!d.armed;
+      };
+      window.addEventListener('thanos-videos-reply', onReply);
+      try { window.dispatchEvent(new CustomEvent('thanos-query-videos', { detail: { reqId } })); } catch (e) {}
+      window.removeEventListener('thanos-videos-reply', onReply);
+      if (resp) {
+        if (videos.length > 0 || armed) {
+          resp({ ok: true, videos, armed });
+          return false;
+        }
+        if (window === window.top) {
+          setTimeout(() => { try { resp({ ok: true, videos, armed }); } catch (e) {} }, 45);
+          return true;
+        }
+      }
+      return false;
     }
     return false;
   });

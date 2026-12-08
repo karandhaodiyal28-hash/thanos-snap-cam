@@ -8,12 +8,15 @@ const tabStatus = new Map();
 const DEFAULTS = {
   enabled: true,
   sitePrefs: {},
+  feedMode: 'camera',      // camera | mirror | display | custom-video
+  mirrorTarget: 'auto',    // auto | v1 | v2 ...
   snapDetect: true,
   sensitivity: 'medium',
-  bgMode: 'none',          // none | blur | preset | solid | custom
+  bgMode: 'none',          // none | blur | preset | solid | custom | custom-video
   bgPreset: 'space',       // space | aurora | beach
   bgSolid: '#2a1a4a',
   bgCustom: '',            // dataURL
+  customVideoVersion: 0,   // bumped whenever customVideoData changes
   effectMode: 'dust',      // dust | fade
   dissolveMs: 2400,
   particles: 'high',       // low | medium | high
@@ -37,6 +40,9 @@ function updateBadge(tabId, status) {
   if (tabId == null) return;
   let txt = '';
   if (status === 'vanished') txt = 'GONE';
+  else if (status === 'mirroring' || status === 'mirror-wait') txt = 'MIR';
+  else if (status === 'displaying' || status === 'display-wait') txt = 'TAB';
+  else if (status === 'custom-vid') txt = 'VID';
   else if (status === 'armed' || status === 'vanishing' || status === 'restoring') txt = 'ON';
   try { chrome.action.setBadgeText({ tabId, text: txt }); } catch (e) {}
 }
