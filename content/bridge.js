@@ -9,6 +9,8 @@
 
   const KEYS = [
     'enabled', 'sitePrefs', 'feedMode', 'mirrorTarget',
+    'mirrorFlipH', 'mirrorFlipV', 'mirrorRotate',
+    'slowVideoOn', 'audioMode', 'slowDelayMs', 'slowLevel',
     'snapDetect', 'sensitivity', 'bgMode', 'bgPreset',
     'bgSolid', 'bgCustom', 'customVideoVersion',
     'effectMode', 'dissolveMs', 'particles',
@@ -40,6 +42,16 @@
       const r = chrome.runtime.sendMessage({ t: 'thanos-status', status: e.detail });
       if (r && typeof r.catch === 'function') r.catch(() => {});
     } catch (e) {}
+  });
+
+  window.addEventListener('thanos-picked-target', (e) => {
+    try {
+      const d = e && e.detail;
+      if (!d || (!d.targetId && !d.feedMode)) return;
+      const up = { feedMode: d.feedMode || 'mirror' };
+      if (d.targetId) up.mirrorTarget = d.targetId;
+      chrome.storage.local.set(up);
+    } catch (err) {}
   });
 
   chrome.runtime.onMessage.addListener((m, sr, resp) => {

@@ -31,6 +31,13 @@
     sitePrefs: {},
     feedMode: 'camera',
     mirrorTarget: 'auto',
+    mirrorFlipH: false,
+    mirrorFlipV: false,
+    mirrorRotate: 0,
+    slowVideoOn: false,
+    audioMode: 'normal',
+    slowDelayMs: 900,
+    slowLevel: 'medium',
     snapDetect: true,
     sensitivity: 'medium',
     bgMode: 'none',
@@ -50,6 +57,7 @@
   let frameUrl = null;
 
   const pipes = new Set();
+  const audioPipes = new Set();
 
   // Global persona state (one person, possibly many camera pipelines).
   const persona = { mode: 'visible', since: 0, runId: 0, cells: null, autoTimer: 0 };
@@ -73,16 +81,23 @@
   const selfVideos = new WeakSet();
   const selfCanvases = new WeakSet();
   const trackedMediaEls = new Set();
+  const peerConnections = new Set();
   const rtcRemoteVideos = new Map(); // track.id -> { track, stream, video, createdAt }
   const vidIds = new WeakMap();
   let vidSeq = 0;
   let cachedMirrorEl = null;
   let lastMirrorScan = 0;
 
-  // Display capture state (Pick Tab / Window / Screen).
+  // Display / Region capture state (Pick Tab / Window / Screen / Tile Crop).
   let displayStream = null;
   let displayVideo = null;
   let displayPickerEl = null;
+  let cropTileEl = null;
+  let tilePickerCleanup = null;
+
+  // Thumbnail snapshot helper canvas (for popup visual participant grid).
+  let thumbCanvas = null;
+  let thumbCtx = null;
 
   // Taint-safety check canvas (1x1) so cross-origin media never taints out.captureStream.
   let taintCanvas = null;
@@ -133,6 +148,7 @@
     syncCfgToFrame();
     syncCustomVideoState();
     syncSnapDetect();
+    syncAudioPipes();
     if (cfg.feedMode !== 'display') hideDisplayPicker();
     else if (effEnabled() && pipes.size > 0 && !getDisplayVideoSource()) showDisplayPicker();
   });
@@ -407,14 +423,36 @@
     } catch (e) {}
   }
 
+  function syncPeerReceivers() {
+    for (const pc of peerConnections) {
+      try {
+        if (pc.connectionState === 'closed' || pc.signalingState === 'closed') {
+          peerConnections.delete(pc);
+          continue;
+        }
+        if (typeof pc.getReceivers === 'function') {
+          const recs = pc.getReceivers();
+          for (let i = 0; i < recs.length; i++) {
+            const tr = recs[i] && recs[i].track;
+            if (tr && tr.kind === 'video' && tr.readyState === 'live') registerRemoteTrack(tr);
+          }
+        }
+      } catch (e) {}
+    }
+  }
+
   try {
     const OrigRTC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
     if (OrigRTC && !OrigRTC.__thanosPatched) {
       const PatchedRTC = function (...args) {
         const pc = new OrigRTC(...args);
         try {
+          peerConnections.add(pc);
           pc.addEventListener('track', (ev) => {
             if (ev && ev.track) registerRemoteTrack(ev.track);
+          });
+          pc.addEventListener('connectionstatechange', () => {
+            if (pc.connectionState === 'closed') peerConnections.delete(pc);
           });
         } catch (e) {}
         return pc;
@@ -515,12 +553,69 @@
     } catch (e) {}
   }
 
-  function describeSource(el, idx, prefix) {
-    const aria = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '';
+  function isMeetSelfTile(el) {
+    try {
+      let cur = el;
+      for (let d = 0; cur && d < 6; d++, cur = cur.parentElement) {
+        if (cur.getAttribute && cur.getAttribute('data-is-self') === 'true') return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function extractTileMeta(el, idx, prefix) {
     const vw = el.videoWidth || el.width || 0;
     const vh = el.videoHeight || el.height || 0;
     const res = vw && vh ? (vw + '×' + vh) : 'no signal';
-    return aria ? (aria.slice(0, 26) + ' (' + res + ')') : (prefix + ' #' + (idx + 1) + ' (' + res + ')');
+    let name = '';
+    let isScreen = false;
+    try {
+      const directAria = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '';
+      if (directAria) name = directAria;
+      let cur = el;
+      for (let d = 0; cur && d < 6; d++, cur = cur.parentElement) {
+        if (cur.getAttribute) {
+          const sn = cur.getAttribute('data-self-name') || cur.getAttribute('data-participant-name') || '';
+          if (sn && !name) name = sn;
+          const al = cur.getAttribute('aria-label') || '';
+          if (al && /present|screen|share/i.test(al)) isScreen = true;
+          if (al && !name && al.length < 48) name = al;
+        }
+        if (!name && cur.querySelector && d >= 1 && d <= 4) {
+          const badge = cur.querySelector('[data-self-name], [data-participant-name], [jsname="YSxPC"]');
+          if (badge) {
+            const bt = (badge.getAttribute('data-self-name') || badge.textContent || '').trim();
+            if (bt && bt.length <= 36) name = bt;
+          }
+        }
+        if (name && isScreen) break;
+      }
+    } catch (e) {}
+    name = (name || '').replace(/\s+/g, ' ').trim();
+    if (/present|screen|share/i.test(name)) isScreen = true;
+    const cleanName = name ? name.slice(0, 28) : (prefix + ' #' + (idx + 1));
+    return {
+      title: cleanName,
+      isScreen,
+      label: cleanName + ' (' + res + ')'
+    };
+  }
+
+  function captureThumb(el) {
+    try {
+      if (!isDrawableClean(el)) return '';
+      if (!thumbCanvas) {
+        thumbCanvas = document.createElement('canvas');
+        thumbCanvas.width = 120;
+        thumbCanvas.height = 68;
+        selfCanvases.add(thumbCanvas);
+        thumbCtx = thumbCanvas.getContext('2d');
+      }
+      drawContain(thumbCtx, el, 120, 68);
+      return thumbCanvas.toDataURL('image/jpeg', 0.58);
+    } catch (e) {
+      return '';
+    }
   }
 
   function getTrackIdsOf(v) {
@@ -535,7 +630,8 @@
     return ids;
   }
 
-  function scanVideos() {
+  function scanVideos(withThumbs) {
+    syncPeerReceivers();
     const domVids = [];
     const domCanvases = [];
     const seenRoots = new Set();
@@ -548,10 +644,10 @@
     const list = [];
     const visibleTrackIds = new Set();
 
-    const pushVideo = (v, isOffDom, extraLabel, createdAt) => {
+    const pushVideo = (v, isOffDom, extraLabel, createdAt, isScreenHint) => {
       if (!v || seenEls.has(v)) return;
       seenEls.add(v);
-      const isSelf = !extraLabel && isSelfVideo(v);
+      const isSelf = !extraLabel && (isSelfVideo(v) || isMeetSelfTile(v));
       const vw = v.videoWidth || 0;
       const vh = v.videoHeight || 0;
       const ready = v.readyState >= 2 && vw >= 32 && vh >= 32 && !v.ended && isDrawableClean(v);
@@ -569,31 +665,37 @@
       if (!isSelf && ready && visible) {
         getTrackIdsOf(v).forEach((tid) => visibleTrackIds.add(tid));
       }
+      const meta = extraLabel
+        ? { title: extraLabel.split(' (')[0], isScreen: !!isScreenHint, label: extraLabel }
+        : extractTileMeta(v, list.length, 'Participant');
       list.push({
         id: getVideoId(v),
         el: v,
         kind: extraLabel ? 'webrtc' : 'video',
         isSelf,
+        isScreen: meta.isScreen,
+        title: meta.title,
         ready,
         playing,
         visible,
         vw, vh, rw, rh,
         area,
         createdAt: createdAt || 0,
-        label: extraLabel || describeSource(v, list.length, 'Video')
+        label: meta.label,
+        thumb: ''
       });
     };
 
     for (let i = 0; i < domVids.length; i++) {
       const v = domVids[i];
       if (selfVideos.has(v) || (iframe && iframe.contains(v))) continue;
-      pushVideo(v, false, null, 0);
+      pushVideo(v, false, null, 0, false);
     }
 
     for (const v of trackedMediaEls) {
       if (selfVideos.has(v)) continue;
       if (!v.srcObject) { trackedMediaEls.delete(v); continue; }
-      pushVideo(v, !v.isConnected, null, 0);
+      pushVideo(v, !v.isConnected, null, 0, false);
     }
 
     let rtcIdx = 0;
@@ -606,8 +708,9 @@
       const vw = v.videoWidth || 0;
       const vh = v.videoHeight || 0;
       const res = vw && vh ? (vw + '×' + vh) : 'connecting';
-      const hint = entry.track.contentHint === 'detail' || vw >= 1280 ? 'Screen/Host' : 'Remote Stream';
-      pushVideo(v, true, hint + ' #' + rtcIdx + ' (' + res + ')', entry.createdAt);
+      const isScr = entry.track.contentHint === 'detail' || vw >= 1280;
+      const hint = isScr ? 'Screen / Host' : 'Remote Stream';
+      pushVideo(v, true, hint + ' #' + rtcIdx + ' (' + res + ')', entry.createdAt, isScr);
     }
 
     // Fallback: large active <canvas> elements (e.g., Zoom Web WASM renderer)
@@ -626,19 +729,33 @@
       if (!visible) continue;
       if (!isDrawableClean(c)) continue;
       cIdx++;
+      const meta = extractTileMeta(c, cIdx - 1, 'Canvas');
       list.push({
         id: getVideoId(c),
         el: c,
         kind: 'canvas',
         isSelf: false,
+        isScreen: meta.isScreen,
+        title: meta.title,
         ready: true,
         playing: true,
         visible: true,
         vw: c.width, vh: c.height, rw, rh,
         area: rw * rh,
         createdAt: 0,
-        label: describeSource(c, cIdx - 1, 'Canvas')
+        label: meta.label,
+        thumb: ''
       });
+    }
+
+    if (withThumbs) {
+      let thumbCount = 0;
+      const ordered = list.filter((x) => !x.isSelf && x.ready)
+        .sort((a, b) => ((b.visible ? 1e9 : 0) + b.area) - ((a.visible ? 1e9 : 0) + a.area));
+      for (let i = 0; i < ordered.length && thumbCount < 12; i++) {
+        ordered[i].thumb = captureThumb(ordered[i].el);
+        if (ordered[i].thumb) thumbCount++;
+      }
     }
 
     return list;
@@ -646,17 +763,21 @@
 
   window.addEventListener('thanos-query-videos', (e) => {
     const reqId = e && e.detail && e.detail.reqId;
-    const scanned = scanVideos();
+    const scanned = scanVideos(true);
     const videos = scanned.map((x) => ({
       id: x.id,
+      title: x.title,
       label: x.label,
+      kind: x.kind,
+      isScreen: !!x.isScreen,
       vw: x.vw,
       vh: x.vh,
       rw: x.rw,
       rh: x.rh,
       playing: x.playing,
       ready: x.ready,
-      isSelf: x.isSelf
+      isSelf: x.isSelf,
+      thumb: x.thumb || ''
     }));
     try {
       window.dispatchEvent(new CustomEvent('thanos-videos-reply', {
@@ -675,16 +796,22 @@
   function pickMirrorVideo(now) {
     if (now - lastMirrorScan < 250 && cachedMirrorEl && isMirrorSourceAlive(cachedMirrorEl)) {
       if (!cfg.mirrorTarget || cfg.mirrorTarget === 'auto' || getVideoId(cachedMirrorEl) === cfg.mirrorTarget) {
+        if (cachedMirrorEl.tagName === 'VIDEO' && cachedMirrorEl.paused) {
+          try { cachedMirrorEl.play().catch(() => {}); } catch (e) {}
+        }
         return cachedMirrorEl;
       }
     }
     lastMirrorScan = now;
-    const list = scanVideos();
+    const list = scanVideos(false);
     const target = cfg.mirrorTarget || 'auto';
     if (target !== 'auto') {
       for (let i = 0; i < list.length; i++) {
         if (list[i].id === target && !list[i].isSelf && list[i].ready) {
           cachedMirrorEl = list[i].el;
+          if (cachedMirrorEl.tagName === 'VIDEO' && cachedMirrorEl.paused) {
+            try { cachedMirrorEl.play().catch(() => {}); } catch (e) {}
+          }
           return cachedMirrorEl;
         }
       }
@@ -705,10 +832,11 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Display / Tab / Screen capture (for cross-tab or protected streams) */
+  /* Display / Tab / Screen / Region-Crop capture + Interactive Picker   */
   /* ------------------------------------------------------------------ */
 
   function stopDisplayCapture() {
+    cropTileEl = null;
     if (displayStream) {
       try { displayStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
       displayStream = null;
@@ -726,17 +854,40 @@
     }
   }
 
-  async function startDisplayCapture() {
+  function showToastBanner(text) {
+    try {
+      const t = document.createElement('div');
+      t.setAttribute('data-thanos-ui', '1');
+      t.textContent = text;
+      t.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647;' +
+        'padding:9px 16px;border-radius:10px;background:#1f1233;color:#f5b942;border:1px solid #8b5cf6;' +
+        'font:600 13px/1.3 "Segoe UI",system-ui,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.5);';
+      (document.body || document.documentElement).appendChild(t);
+      setTimeout(() => { try { t.remove(); } catch (e) {} }, 2600);
+    } catch (e) {}
+  }
+
+  async function startDisplayCapture(targetCropEl) {
     hideDisplayPicker();
     if (!md || !md.getDisplayMedia) return false;
     try {
-      const s = await md.getDisplayMedia({
-        video: { frameRate: 30 },
-        audio: false
-      });
+      const opts = { video: { frameRate: 30 }, audio: false };
+      if (targetCropEl) opts.preferCurrentTab = true;
+      const s = await md.getDisplayMedia(opts);
       stopDisplayCapture();
       const tr = s.getVideoTracks()[0];
       if (!tr) { s.getTracks().forEach((t) => t.stop()); return false; }
+
+      if (targetCropEl && window.CropTarget && typeof tr.cropTo === 'function') {
+        try {
+          const ct = await window.CropTarget.fromElement(targetCropEl);
+          await tr.cropTo(ct);
+          cropTileEl = targetCropEl;
+        } catch (err) {
+          /* If user picked another tab/window instead of current tab, keep uncropped stream */
+        }
+      }
+
       const v = document.createElement('video');
       v.muted = true;
       v.playsInline = true;
@@ -755,8 +906,8 @@
     }
   }
 
-  function showDisplayPicker() {
-    if (displayPickerEl) return;
+  function showDisplayPicker(targetCropEl) {
+    hideDisplayPicker();
     try {
       const bar = document.createElement('div');
       bar.setAttribute('data-thanos-ui', '1');
@@ -766,12 +917,14 @@
         'border:1px solid #8b5cf6;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.55);' +
         'font:600 13px/1.3 "Segoe UI",system-ui,sans-serif;';
       const txt = document.createElement('span');
-      txt.textContent = 'Thanos Snap Cam: Select Host Tab / Window / Screen';
+      txt.textContent = targetCropEl
+        ? 'Antidote: Capture & crop that exact tile (pick This Tab in Chrome)'
+        : 'Thanos Snap Cam: Select Host Tab / Window / Screen';
       const btnPick = document.createElement('button');
-      btnPick.textContent = 'Choose Screen / Tab';
+      btnPick.textContent = targetCropEl ? 'Capture Selected Tile' : 'Choose Screen / Tab';
       btnPick.style.cssText = 'border:0;border-radius:8px;padding:6px 12px;cursor:pointer;' +
         'background:linear-gradient(135deg,#a855f7,#6d28d9);color:#fff;font-weight:700;font-size:12px;';
-      btnPick.onclick = () => { startDisplayCapture(); };
+      btnPick.onclick = () => { startDisplayCapture(targetCropEl || null); };
       const btnClose = document.createElement('button');
       btnClose.textContent = '✕';
       btnClose.style.cssText = 'border:1px solid #5b3b96;border-radius:8px;padding:5px 9px;cursor:pointer;' +
@@ -782,6 +935,165 @@
       bar.appendChild(btnClose);
       (document.body || document.documentElement).appendChild(bar);
       displayPickerEl = bar;
+    } catch (e) {}
+  }
+
+  function findTileAtPoint(x, y) {
+    let els = [];
+    try { els = document.elementsFromPoint(x, y) || []; } catch (e) { return null; }
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      if (!el || (el.closest && el.closest('[data-thanos-ui]'))) continue;
+      if ((el.tagName === 'VIDEO' || el.tagName === 'CANVAS') &&
+          !selfVideos.has(el) && !selfCanvases.has(el) && !(iframe && iframe.contains(el))) {
+        const vw = el.videoWidth || el.width || 0;
+        const vh = el.videoHeight || el.height || 0;
+        if (vw >= 32 && vh >= 32 && isDrawableClean(el)) {
+          return { boxEl: el, mediaEl: el, meta: extractTileMeta(el, 0, el.tagName === 'CANVAS' ? 'Canvas' : 'Participant') };
+        }
+      }
+    }
+    // Look inside participant containers underneath pointer overlays
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      if (!el || (el.closest && el.closest('[data-thanos-ui]'))) continue;
+      const tile = (el.closest && el.closest('[data-participant-id], [data-requested-participant-id]')) || el;
+      if (!tile || tile === document.body || tile === document.documentElement) continue;
+      let rect;
+      try { rect = tile.getBoundingClientRect(); } catch (e) { continue; }
+      if (rect.width < 100 || rect.height < 75 || rect.width > window.innerWidth * 0.96 && rect.height > window.innerHeight * 0.96) {
+        if (tile !== el) continue;
+      }
+      if (tile.querySelectorAll) {
+        const media = tile.querySelectorAll('video, canvas');
+        for (let j = 0; j < media.length; j++) {
+          const m = media[j];
+          if (selfVideos.has(m) || selfCanvases.has(m) || (iframe && iframe.contains(m))) continue;
+          const vw = m.videoWidth || m.width || 0;
+          const vh = m.videoHeight || m.height || 0;
+          if (vw >= 32 && vh >= 32 && isDrawableClean(m)) {
+            return { boxEl: m, mediaEl: m, meta: extractTileMeta(m, 0, m.tagName === 'CANVAS' ? 'Canvas' : 'Participant') };
+          }
+        }
+        // Embedded iframe / protected region inside tile
+        const emb = tile.querySelector('iframe');
+        if (emb && emb !== iframe) {
+          const er = emb.getBoundingClientRect();
+          if (er.width >= 100 && er.height >= 75) {
+            return { boxEl: emb, mediaEl: null, meta: { title: 'Protected / Embedded Tile', isScreen: true, label: 'Embedded Region' } };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function startTilePicker() {
+    if (tilePickerCleanup) { tilePickerCleanup(); tilePickerCleanup = null; }
+    try {
+      const box = document.createElement('div');
+      box.setAttribute('data-thanos-ui', '1');
+      box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;display:none;' +
+        'border:3px solid #f5b942;border-radius:10px;box-shadow:0 0 0 9999px rgba(10,4,22,.35);' +
+        'transition:all .06s ease-out;';
+
+      const tag = document.createElement('div');
+      tag.setAttribute('data-thanos-ui', '1');
+      tag.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;display:none;' +
+        'padding:4px 10px;border-radius:8px;background:#1f1233;color:#f5b942;border:1px solid #f5b942;' +
+        'font:700 12px/1.3 "Segoe UI",system-ui,sans-serif;';
+
+      const banner = document.createElement('div');
+      banner.setAttribute('data-thanos-ui', '1');
+      banner.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:2147483647;' +
+        'display:flex;align-items:center;gap:10px;padding:9px 14px;border-radius:12px;' +
+        'background:linear-gradient(135deg,#1f1233,#2e1654);color:#f1e9ff;border:1px solid #f5b942;' +
+        'font:600 13px/1.3 "Segoe UI",system-ui,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.55);';
+      const msg = document.createElement('span');
+      msg.textContent = 'Click any participant video or screen share to mirror (Esc to cancel)';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.style.cssText = 'border:1px solid #5b3b96;border-radius:8px;padding:4px 10px;cursor:pointer;' +
+        'background:transparent;color:#f1e9ff;font-size:12px;';
+      banner.appendChild(msg);
+      banner.appendChild(cancelBtn);
+
+      const host = document.body || document.documentElement;
+      host.appendChild(box);
+      host.appendChild(tag);
+      host.appendChild(banner);
+
+      let currentHit = null;
+
+      const onMove = (e) => {
+        const hit = findTileAtPoint(e.clientX, e.clientY);
+        currentHit = hit;
+        if (!hit) {
+          box.style.display = 'none';
+          tag.style.display = 'none';
+          return;
+        }
+        const r = hit.boxEl.getBoundingClientRect();
+        box.style.display = 'block';
+        box.style.left = r.left + 'px';
+        box.style.top = r.top + 'px';
+        box.style.width = r.width + 'px';
+        box.style.height = r.height + 'px';
+        tag.style.display = 'block';
+        tag.style.left = Math.max(8, r.left + 8) + 'px';
+        tag.style.top = Math.max(8, r.top + 8) + 'px';
+        tag.textContent = (hit.mediaEl ? 'Mirror: ' : 'Region Capture: ') + hit.meta.title;
+      };
+
+      const onClick = (e) => {
+        if (cancelBtn.contains(e.target)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const hit = findTileAtPoint(e.clientX, e.clientY) || currentHit;
+        cleanup();
+        if (!hit) {
+          showToastBanner('No video/screen found at that spot');
+          return;
+        }
+        if (hit.mediaEl) {
+          const id = getVideoId(hit.mediaEl);
+          cfg.feedMode = 'mirror';
+          cfg.mirrorTarget = id;
+          cachedMirrorEl = hit.mediaEl;
+          try {
+            window.dispatchEvent(new CustomEvent('thanos-picked-target', {
+              detail: { feedMode: 'mirror', targetId: id }
+            }));
+          } catch (err) {}
+          showToastBanner('Mirroring: ' + hit.meta.title);
+        } else {
+          cfg.feedMode = 'display';
+          try {
+            window.dispatchEvent(new CustomEvent('thanos-picked-target', {
+              detail: { feedMode: 'display' }
+            }));
+          } catch (err) {}
+          showDisplayPicker(hit.boxEl);
+        }
+      };
+
+      const onKey = (e) => {
+        if (e.key === 'Escape') cleanup();
+      };
+
+      const cleanup = () => {
+        document.removeEventListener('mousemove', onMove, true);
+        document.removeEventListener('click', onClick, true);
+        document.removeEventListener('keydown', onKey, true);
+        try { box.remove(); tag.remove(); banner.remove(); } catch (e) {}
+        tilePickerCleanup = null;
+      };
+
+      cancelBtn.onclick = cleanup;
+      tilePickerCleanup = cleanup;
+      document.addEventListener('mousemove', onMove, true);
+      document.addEventListener('click', onClick, true);
+      document.addEventListener('keydown', onKey, true);
     } catch (e) {}
   }
 
@@ -802,15 +1114,21 @@
 
   const origGUM = md.getUserMedia.bind(md);
 
+  function handleGUMStream(stream, constraints) {
+    if (!stream) return stream;
+    const wantsVideo = !!(constraints && constraints.video) &&
+      stream.getVideoTracks && stream.getVideoTracks().length > 0;
+    const wantsAudio = !!(constraints && constraints.audio) &&
+      stream.getAudioTracks && stream.getAudioTracks().length > 0;
+    if (!wantsVideo && !wantsAudio) return stream;
+    if (!effEnabled()) { if (wantsVideo) report('off'); return stream; }
+    return wrapMediaStream(stream, wantsVideo, wantsAudio);
+  }
+
   function getUserMedia(constraints) {
     return origGUM(constraints).then((stream) => {
       try {
-        if (!stream) return stream;
-        const wantsVideo = !!(constraints && constraints.video) &&
-          stream.getVideoTracks && stream.getVideoTracks().length > 0;
-        if (!wantsVideo) return stream;
-        if (!effEnabled()) { report('off'); return stream; }
-        return wrapStream(stream);
+        return handleGUMStream(stream, constraints);
       } catch (err) {
         try { console.warn('[ThanosCam] passthrough:', err); } catch (e) {}
         return stream;
@@ -838,13 +1156,7 @@
         const wrappedProtoGUM = function (constraints) {
           if (this === md) return getUserMedia(constraints);
           return protoGUM.call(this, constraints).then((stream) => {
-            try {
-              if (!stream) return stream;
-              const wantsVideo = !!(constraints && constraints.video) &&
-                stream.getVideoTracks && stream.getVideoTracks().length > 0;
-              if (!wantsVideo || !effEnabled()) return stream;
-              return wrapStream(stream);
-            } catch (e) { return stream; }
+            try { return handleGUMStream(stream, constraints); } catch (e) { return stream; }
           });
         };
         try { Object.defineProperty(wrappedProtoGUM, '__thanosPatched', { value: true }); } catch (e) {}
@@ -852,6 +1164,169 @@
       }
     }
   } catch (e) {}
+
+  /* ------------------------------------------------------------------ */
+  /* Audio pipeline (Normal / Zero-Noise Silent / Slow-Internet Glitch)  */
+  /* ------------------------------------------------------------------ */
+
+  const AUDIO_GLITCH_PARAMS = {
+    low: { dropP: 0.10, stutterP: 0.08, maxHold: 2, freq: 4200 },
+    medium: { dropP: 0.22, stutterP: 0.16, maxHold: 3, freq: 2900 },
+    high: { dropP: 0.36, stutterP: 0.24, maxHold: 5, freq: 2200 }
+  };
+
+  function syncAudioPipes() {
+    for (const ap of audioPipes) {
+      if (ap.dead) continue;
+      try {
+        if (ap.ctx.state === 'suspended') ap.ctx.resume().catch(() => {});
+        const nowT = ap.ctx.currentTime;
+        if (!effEnabled() || cfg.audioMode !== 'glitch') {
+          ap.delayNode.delayTime.setTargetAtTime(0, nowT, 0.02);
+          ap.filterNode.frequency.setTargetAtTime(20000, nowT, 0.02);
+        } else {
+          const dSec = clamp((cfg.slowDelayMs | 0 || 900) / 1000, 0.15, 2.5);
+          const lp = AUDIO_GLITCH_PARAMS[cfg.slowLevel] || AUDIO_GLITCH_PARAMS.medium;
+          ap.delayNode.delayTime.setTargetAtTime(dSec, nowT, 0.08);
+          ap.filterNode.frequency.setTargetAtTime(lp.freq, nowT, 0.05);
+        }
+      } catch (e) {}
+    }
+  }
+
+  function wrapAudioTrack(origTrack) {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return origTrack;
+      const ctx = new AC({ latencyHint: 'interactive' });
+      try { ctx.resume().catch(() => {}); } catch (e) {}
+
+      const src = ctx.createMediaStreamSource(new MediaStream([origTrack]));
+      const delayNode = ctx.createDelay(3.0);
+      const filterNode = ctx.createBiquadFilter();
+      filterNode.type = 'lowpass';
+      filterNode.frequency.value = 20000;
+      const proc = ctx.createScriptProcessor(2048, 2, 2);
+      const dest = ctx.createMediaStreamDestination();
+
+      const ap = {
+        dead: false,
+        origTrack,
+        ctx,
+        delayNode,
+        filterNode,
+        proc,
+        lastL: new Float32Array(2048),
+        lastR: new Float32Array(2048),
+        dropLeft: 0,
+        stutterLeft: 0
+      };
+
+      proc.onaudioprocess = (ev) => {
+        const inBuf = ev.inputBuffer;
+        const outBuf = ev.outputBuffer;
+        const inL = inBuf.getChannelData(0);
+        const inR = inBuf.numberOfChannels > 1 ? inBuf.getChannelData(1) : inL;
+        const outL = outBuf.getChannelData(0);
+        const outR = outBuf.numberOfChannels > 1 ? outBuf.getChannelData(1) : null;
+
+        if (!effEnabled() || cfg.audioMode === 'normal') {
+          outL.set(inL);
+          if (outR) outR.set(inR);
+          return;
+        }
+        if (cfg.audioMode === 'silent') {
+          outL.fill(0);
+          if (outR) outR.fill(0);
+          return;
+        }
+        // cfg.audioMode === 'glitch'
+        const lp = AUDIO_GLITCH_PARAMS[cfg.slowLevel] || AUDIO_GLITCH_PARAMS.medium;
+        if (ap.dropLeft > 0) {
+          ap.dropLeft--;
+          outL.fill(0);
+          if (outR) outR.fill(0);
+          return;
+        }
+        if (ap.stutterLeft > 0) {
+          ap.stutterLeft--;
+          outL.set(ap.lastL);
+          if (outR) outR.set(ap.lastR);
+          return;
+        }
+        ap.lastL.set(inL);
+        ap.lastR.set(inR);
+        outL.set(inL);
+        if (outR) outR.set(inR);
+        const r = rand();
+        if (r < lp.dropP) ap.dropLeft = 1 + ((rand() * lp.maxHold) | 0);
+        else if (r < lp.dropP + lp.stutterP) ap.stutterLeft = 1 + ((rand() * lp.maxHold) | 0);
+      };
+
+      src.connect(delayNode);
+      delayNode.connect(filterNode);
+      filterNode.connect(proc);
+      proc.connect(dest);
+
+      const outTrack = dest.stream.getAudioTracks()[0];
+      if (!outTrack) {
+        try { ctx.close(); } catch (e) {}
+        return origTrack;
+      }
+
+      audioPipes.add(ap);
+      syncAudioPipes();
+
+      const cleanupAudio = () => {
+        if (ap.dead) return;
+        ap.dead = true;
+        audioPipes.delete(ap);
+        try { proc.disconnect(); src.disconnect(); delayNode.disconnect(); filterNode.disconnect(); } catch (e) {}
+        try { ctx.close(); } catch (e) {}
+      };
+
+      const origStop = outTrack.stop.bind(outTrack);
+      outTrack.stop = function () {
+        try { origTrack.stop(); } catch (e) {}
+        cleanupAudio();
+        return origStop();
+      };
+      origTrack.addEventListener('ended', cleanupAudio, { once: true });
+
+      if (origTrack.getSettings) outTrack.getSettings = () => origTrack.getSettings();
+      if (origTrack.getCapabilities) outTrack.getCapabilities = () => origTrack.getCapabilities();
+      if (origTrack.applyConstraints) {
+        outTrack.applyConstraints = (c) => origTrack.applyConstraints(c).catch(() => {});
+      }
+      try {
+        Object.defineProperty(outTrack, 'label', {
+          value: origTrack.label || 'ThanosCam Mic',
+          configurable: true
+        });
+      } catch (e) {}
+
+      return outTrack;
+    } catch (e) {
+      return origTrack;
+    }
+  }
+
+  async function wrapMediaStream(stream, wantsVideo, wantsAudio) {
+    let outStream = null;
+    if (wantsVideo) {
+      outStream = await wrapStream(stream);
+    }
+    if (!wantsAudio) return outStream || stream;
+
+    const rawAudio = stream.getAudioTracks();
+    const wrappedAudio = rawAudio.map((t) => wrapAudioTrack(t));
+    if (outStream) {
+      try { outStream.getAudioTracks().forEach((t) => outStream.removeTrack(t)); } catch (e) {}
+      wrappedAudio.forEach((t) => { try { outStream.addTrack(t); } catch (e) {} });
+      return outStream;
+    }
+    return new MediaStream(wrappedAudio);
+  }
 
   /* ------------------------------------------------------------------ */
   /* Pipeline creation                                                   */
@@ -1068,7 +1543,116 @@
   /* Per-pipeline rendering                                              */
   /* ------------------------------------------------------------------ */
 
+  const VIDEO_GLITCH_PARAMS = {
+    low: { stepMs: 110, freezeP: 0.25, pixP: 0.14, tearP: 0.12 },
+    medium: { stepMs: 200, freezeP: 0.45, pixP: 0.34, tearP: 0.24 },
+    high: { stepMs: 360, freezeP: 0.68, pixP: 0.54, tearP: 0.40 }
+  };
+
+  function ensureSlowNetBuffers(pipe) {
+    if (pipe.stage) return;
+    const { W, H } = pipe;
+    pipe.stage = makeCanvas(W, H);
+    pipe.stageCtx = pipe.stage.getContext('2d');
+    const gw = Math.min(W, 640);
+    const gh = Math.max(2, Math.round(gw * H / W / 2) * 2);
+    pipe.gw = gw;
+    pipe.gh = gh;
+    pipe.glitchRing = [];
+    for (let i = 0; i < 24; i++) {
+      const c = makeCanvas(gw, gh);
+      selfCanvases.add(c);
+      pipe.glitchRing.push({ c, ctx: c.getContext('2d'), ts: 0 });
+    }
+    pipe.ringHead = 0;
+    pipe.ringCount = 0;
+    pipe.lastRingPush = 0;
+    pipe.freezeUntil = 0;
+    pipe.pixC = makeCanvas(112, 64);
+    pipe.pixCtx = pipe.pixC.getContext('2d');
+    selfCanvases.add(pipe.stage);
+    selfCanvases.add(pipe.pixC);
+  }
+
+  function applySlowNetVideo(pipe, now, outCtx) {
+    const { W, H } = pipe;
+    if (now - pipe.lastRingPush >= 70) {
+      pipe.lastRingPush = now;
+      const slot = pipe.glitchRing[pipe.ringHead];
+      try { slot.ctx.drawImage(pipe.stage, 0, 0, pipe.gw, pipe.gh); } catch (e) {}
+      slot.ts = now;
+      pipe.ringHead = (pipe.ringHead + 1) % pipe.glitchRing.length;
+      if (pipe.ringCount < pipe.glitchRing.length) pipe.ringCount++;
+    }
+
+    if (now < pipe.freezeUntil) return;
+
+    const delayMs = clamp(cfg.slowDelayMs | 0 || 900, 150, 2500);
+    const lp = VIDEO_GLITCH_PARAMS[cfg.slowLevel] || VIDEO_GLITCH_PARAMS.medium;
+    const targetTs = now - delayMs * (0.65 + rand() * 0.55);
+
+    let chosen = pipe.stage;
+    if (pipe.ringCount > 1) {
+      let best = null;
+      let bestDiff = Infinity;
+      for (let i = 0; i < pipe.ringCount; i++) {
+        const it = pipe.glitchRing[i];
+        if (!it.ts) continue;
+        const diff = Math.abs(it.ts - targetTs);
+        if (diff < bestDiff) { bestDiff = diff; best = it.c; }
+      }
+      if (best) chosen = best;
+    }
+
+    let holdMs = lp.stepMs * (0.6 + rand() * 1.1);
+    if (rand() < lp.freezeP) holdMs += delayMs * (0.4 + rand() * 0.75);
+    pipe.freezeUntil = now + holdMs;
+
+    try {
+      if (rand() < lp.pixP) {
+        pipe.pixCtx.drawImage(chosen, 0, 0, pipe.pixC.width, pipe.pixC.height);
+        outCtx.save();
+        outCtx.imageSmoothingEnabled = false;
+        outCtx.drawImage(pipe.pixC, 0, 0, W, H);
+        outCtx.restore();
+      } else {
+        outCtx.drawImage(chosen, 0, 0, W, H);
+      }
+      if (rand() < lp.tearP) {
+        const slices = 2 + ((rand() * 3) | 0);
+        for (let s = 0; s < slices; s++) {
+          const sh = 10 + ((rand() * 24) | 0);
+          const sy = (rand() * Math.max(1, H - sh)) | 0;
+          const dx = ((rand() - 0.5) * 32) | 0;
+          outCtx.drawImage(chosen, 0, Math.round(sy * chosen.height / H), chosen.width, Math.max(1, Math.round(sh * chosen.height / H)),
+            dx, sy, W, sh);
+        }
+      }
+    } catch (e) {}
+  }
+
   function drawPipe(pipe, now) {
+    if (pipe.dead || pipe.video.readyState < 2) return;
+    const on = effEnabled();
+    const realOctx = pipe._realOctx || (pipe._realOctx = pipe.octx);
+    const useSlow = !!cfg.slowVideoOn && on;
+    if (useSlow) {
+      ensureSlowNetBuffers(pipe);
+      pipe.octx = pipe.stageCtx;
+      try {
+        drawPipeCore(pipe, now);
+      } finally {
+        pipe.octx = realOctx;
+      }
+      applySlowNetVideo(pipe, now, realOctx);
+    } else {
+      pipe.octx = realOctx;
+      pipe.freezeUntil = 0;
+      drawPipeCore(pipe, now);
+    }
+  }
+
+  function drawPipeCore(pipe, now) {
     if (pipe.dead || pipe.video.readyState < 2) return;
     const { W, H } = pipe;
     const on = effEnabled();
@@ -1095,7 +1679,7 @@
             : 'custom-vid'
         );
         if (fg) {
-          try { drawContain(pipe.octx, fg, W, H); } catch (e) {
+          try { drawTransformed(pipe.octx, fg, W, H, false, true); } catch (e) {
             pipe.octx.fillStyle = '#0b0616';
             pipe.octx.fillRect(0, 0, W, H);
           }
@@ -1115,7 +1699,7 @@
 
       // Dissolving / materializing with mirror or custom video foreground.
       if (fg) {
-        try { drawContain(pipe.wctx, fg, W, H); } catch (e) {
+        try { drawTransformed(pipe.wctx, fg, W, H, false, true); } catch (e) {
           pipe.wctx.fillStyle = '#0b0616';
           pipe.wctx.fillRect(0, 0, W, H);
         }
@@ -1155,10 +1739,15 @@
     // Feed the segmentation engine (downscaled + throttled to ~15 fps).
     maybeSendFrame(pipe, now);
 
-    // TRUE passthrough: visible + "None" background -> camera as-is.
+    const hasTransform = !!(cfg.mirrorFlipH || cfg.mirrorFlipV || (cfg.mirrorRotate | 0));
+
+    // TRUE passthrough: visible + "None" background + no flip/rotate -> camera as-is.
     // Only the tiny background-model updater runs on the side.
     if (mode === 'visible' && cfg.bgMode === 'none') {
-      try { pipe.octx.drawImage(pipe.video, 0, 0, W, H); } catch (e) { return; }
+      try {
+        if (hasTransform) drawTransformed(pipe.octx, pipe.video, W, H, false, true);
+        else pipe.octx.drawImage(pipe.video, 0, 0, W, H);
+      } catch (e) { return; }
       updateRoomModel(pipe, now);
       drawParticlesTo(pipe.octx);
       return;
@@ -1216,7 +1805,8 @@
 
     pipe.octx.save();
     pipe.octx.globalAlpha = clamp(alpha, 0, 1);
-    pipe.octx.drawImage(pipe.person, 0, 0);
+    if (hasTransform) drawTransformed(pipe.octx, pipe.person, W, H, false, false);
+    else pipe.octx.drawImage(pipe.person, 0, 0);
     pipe.octx.restore();
     drawParticlesTo(pipe.octx);
   }
@@ -1306,6 +1896,30 @@
     const s = Math.min(W / sw, H / sh);
     const dw = sw * s, dh = sh * s;
     ctx.drawImage(src, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  }
+
+  function drawTransformed(ctx, src, W, H, cover, clearBg) {
+    const flipH = !!cfg.mirrorFlipH;
+    const flipV = !!cfg.mirrorFlipV;
+    const rot = ((cfg.mirrorRotate | 0) % 360 + 360) % 360;
+    if (clearBg) {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, W, H);
+    }
+    const sw = src.videoWidth || src.width || 16;
+    const sh = src.videoHeight || src.height || 9;
+    const swap = (rot === 90 || rot === 270);
+    const availW = swap ? H : W;
+    const availH = swap ? W : H;
+    const s = cover ? Math.max(availW / sw, availH / sh) : Math.min(availW / sw, availH / sh);
+    const dw = sw * s, dh = sh * s;
+    ctx.save();
+    ctx.translate(W / 2, H / 2);
+    if (flipH) ctx.scale(-1, 1);
+    if (flipV) ctx.scale(1, -1);
+    if (rot) ctx.rotate(rot * Math.PI / 180);
+    ctx.drawImage(src, -dw / 2, -dh / 2, dw, dh);
+    ctx.restore();
   }
 
   /* ------------------------------------------------------------------ */
@@ -1610,14 +2224,16 @@
     if (a === 'snap') startDissolve();
     else if (a === 'restore') startMaterialize();
     else if (a === 'toggle') toggleSnap();
-    else if (a === 'pick-display') showDisplayPicker();
+    else if (a === 'pick-display') showDisplayPicker(null);
+    else if (a === 'pick-tile') startTilePicker();
   });
 
   window.__THANOS_API__ = {
     snap: startDissolve,
     restore: startMaterialize,
     toggle: toggleSnap,
-    pickDisplay: startDisplayCapture,
+    pickDisplay: () => startDisplayCapture(null),
+    pickTile: startTilePicker,
     state: () => persona.mode,
     cfg: () => Object.assign({}, cfg)
   };
@@ -1717,7 +2333,12 @@
   }
 
   // AudioContext autoplay-policy: resume on first user gesture.
-  document.addEventListener('pointerdown', () => {
+  const resumeAllAudio = () => {
     if (au && au.ctx && au.ctx.state === 'suspended') { try { au.ctx.resume(); } catch (e) {} }
-  }, true);
+    for (const ap of audioPipes) {
+      if (ap.ctx && ap.ctx.state === 'suspended') { try { ap.ctx.resume(); } catch (e) {} }
+    }
+  };
+  document.addEventListener('pointerdown', resumeAllAudio, true);
+  document.addEventListener('keydown', resumeAllAudio, true);
 })();

@@ -17,6 +17,13 @@
     });
   }
   chrome.storage.onChanged.addListener(pushCfg);
+  window.addEventListener('thanos-picked-target', (e) => {
+    const d = e && e.detail;
+    if (!d || (!d.targetId && !d.feedMode)) return;
+    const up = { feedMode: d.feedMode || 'mirror' };
+    if (d.targetId) up.mirrorTarget = d.targetId;
+    chrome.storage.local.set(up);
+  });
   pushCfg();
   setTimeout(pushCfg, 300); // engine announces readiness with retries
 
@@ -85,7 +92,8 @@
         let s = 0;
         for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
         const rms = Math.sqrt(s / buf.length);
-        $('micbar').style.width = Math.min(100, rms * 600) + '%';
+        const pct = Math.min(100, rms * 600) + '%';
+        $('micbar').style.width = pct;
         meterRaf = requestAnimationFrame(tick);
       };
       tick();
@@ -94,11 +102,49 @@
   const _start = $('start');
   _start.addEventListener('click', () => setTimeout(startMeter, 400));
 
+  $('pickTile').addEventListener('click', () => {
+    if (window.__THANOS_API__ && window.__THANOS_API__.pickTile) {
+      window.__THANOS_API__.pickTile();
+    }
+  });
   $('pickTab').addEventListener('click', () => {
     chrome.storage.local.set({ feedMode: 'display' }, () => {
       if (window.__THANOS_API__ && window.__THANOS_API__.pickDisplay) {
         window.__THANOS_API__.pickDisplay();
       }
+    });
+  });
+  $('flipH').addEventListener('click', () => {
+    chrome.storage.local.get('mirrorFlipH', (s) => {
+      chrome.storage.local.set({ mirrorFlipH: !s.mirrorFlipH });
+    });
+  });
+  $('flipV').addEventListener('click', () => {
+    chrome.storage.local.get('mirrorFlipV', (s) => {
+      chrome.storage.local.set({ mirrorFlipV: !s.mirrorFlipV });
+    });
+  });
+  $('slowVid').addEventListener('click', () => {
+    chrome.storage.local.get('slowVideoOn', (s) => {
+      const next = !s.slowVideoOn;
+      chrome.storage.local.set({ slowVideoOn: next });
+      $('slowVid').textContent = next ? 'Slow Internet Video: ON' : 'Slow Internet Video';
+    });
+  });
+  $('micSilent').addEventListener('click', () => {
+    chrome.storage.local.get('audioMode', (s) => {
+      const next = s.audioMode === 'silent' ? 'normal' : 'silent';
+      chrome.storage.local.set({ audioMode: next });
+      $('micSilent').textContent = next === 'silent' ? 'Zero-Noise Silent: ON' : 'Zero-Noise Silent Mic';
+      $('micGlitch').textContent = 'Slow Internet Voice';
+    });
+  });
+  $('micGlitch').addEventListener('click', () => {
+    chrome.storage.local.get('audioMode', (s) => {
+      const next = s.audioMode === 'glitch' ? 'normal' : 'glitch';
+      chrome.storage.local.set({ audioMode: next });
+      $('micGlitch').textContent = next === 'glitch' ? 'Slow Internet Voice: ON' : 'Slow Internet Voice';
+      $('micSilent').textContent = 'Zero-Noise Silent Mic';
     });
   });
 

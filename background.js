@@ -10,6 +10,13 @@ const DEFAULTS = {
   sitePrefs: {},
   feedMode: 'camera',      // camera | mirror | display | custom-video
   mirrorTarget: 'auto',    // auto | v1 | v2 ...
+  mirrorFlipH: false,      // horizontal mirror flip
+  mirrorFlipV: false,      // vertical upside-down flip
+  mirrorRotate: 0,         // 0 | 90 | 180 | 270
+  slowVideoOn: false,      // slow-internet / glitch video lag effect
+  audioMode: 'normal',     // normal | silent | glitch
+  slowDelayMs: 900,        // 150..2500 ms simulated ping/lag delay
+  slowLevel: 'medium',     // low | medium | high
   snapDetect: true,
   sensitivity: 'medium',
   bgMode: 'none',          // none | blur | preset | solid | custom | custom-video

@@ -12,6 +12,31 @@ using the standard camera API.
 
 ---
 
+## What's new in v1.4
+
+- **Slow Internet / Glitch Effect (Video + Voice):** simulate realistic
+  high-ping internet lag with frame freezes, slow-motion stutter, low-bitrate
+  pixelation, packet-loss tear glitches, and voice chop/delay — with an
+  adjustable **Ping / Lag Delay** slider (`0.15s–2.5s`) and **Glitch Intensity**
+  (`Light / Medium / Heavy`).
+- **Zero-Noise Silent Mic (Open Mic):** keeps your microphone visibly open and
+  active in Google Meet / browser calls while sending 100% digital zero-noise
+  silence (zero background sound transmitted).
+
+## What's new in v1.3
+
+- **Multi-participant visual picker:** see live thumbnail previews + extracted
+  participant names / screen-share labels right in the popup, or use
+  **Pick on Page / Click Tile** to click directly on any person or screen
+  share in Google Meet / Zoom / Teams.
+- **Orientation controls (Flip H / Flip V / Rotate 90°):** fix inverted,
+  mirrored, or sideways video feeds in real time.
+- **Region-Capture Antidote (`CropTarget`):** if a host tile uses a protected
+  or cross-origin embed that cannot be read directly from the DOM, the tile
+  picker offers 1-click tab region capture cropped to that exact tile.
+- **Stronger Google Meet tracking:** ignores Meet's `[data-is-self="true"]`
+  self-view and polls active `RTCPeerConnection` receivers dynamically.
+
 ## What's new in v1.2
 
 - **Mirror host video (hide your face):** automatically captures the host/remote
