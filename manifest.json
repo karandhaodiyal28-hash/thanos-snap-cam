@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Thanos Snap Cam - Vanish & Virtual Background",
   "short_name": "ThanosSnapCam",
-  "version": "1.4.0",
-  "description": "Vanish with Thanos dust, mirror any call participant/screen, simulate slow internet lag & glitch (video + voice), or keep mic open with zero noise. 100% on-device.",
+  "version": "1.5.0",
+  "description": "Vanish with Thanos dust, mirror participants, record attentive loops, freeze frames, fake slow internet lag (video + voice), voice changer, ambient mic sounds & face privacy. 100% on-device.",
   "minimum_chrome_version": "111",
   "permissions": ["storage", "unlimitedStorage", "activeTab"],
   "host_permissions": ["http://*/*", "https://*/*"],
@@ -30,6 +30,24 @@
         "default": "Alt+Shift+S"
       },
       "description": "Snap / Restore (toggle vanish effect)"
+    },
+    "toggle-freeze": {
+      "suggested_key": {
+        "default": "Alt+Shift+F"
+      },
+      "description": "Toggle Freeze Frame"
+    },
+    "toggle-silent": {
+      "suggested_key": {
+        "default": "Alt+Shift+M"
+      },
+      "description": "Toggle Zero-Noise Silent Mic"
+    },
+    "toggle-slow": {
+      "suggested_key": {
+        "default": "Alt+Shift+G"
+      },
+      "description": "Toggle Slow Internet Glitch (Video + Voice)"
     }
   },
   "content_scripts": [

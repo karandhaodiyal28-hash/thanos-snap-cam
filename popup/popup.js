@@ -1,4 +1,4 @@
-/* Thanos Snap Cam - popup logic */
+/* Thanos Snap Cam - popup logic (v1.5.0) */
 
 'use strict';
 
@@ -34,13 +34,15 @@ function sendCmd(action) {
   return chrome.tabs.sendMessage(tab.id, { t: 'thanos-cmd', action });
 }
 
-/* ---------- status ---------- */
+/* ---------- status & loop poll ---------- */
 
 const STATUS_MAP = {
   idle:           ['No camera yet', 'st-idle'],
   armed:          ['Armed - camera active', 'st-armed'],
-  mirroring:      ['Mirroring host video', 'st-armed'],
-  'mirror-wait':  ['Waiting for host video', 'st-gone'],
+  frozen:         ['Frame FROZEN', 'st-gone'],
+  looping:        ['Playing Attentive Loop', 'st-armed'],
+  mirroring:      ['Mirroring participant', 'st-armed'],
+  'mirror-wait':  ['Waiting for participant', 'st-gone'],
   displaying:     ['Sharing Tab / Screen', 'st-armed'],
   'display-wait': ['Pick a Tab / Screen', 'st-gone'],
   'custom-vid':   ['Playing custom video', 'st-armed'],
@@ -60,9 +62,53 @@ function pollStatus() {
   });
 }
 
+function pollLoopStatus() {
+  if (!tab || !tab.id) return;
+  chrome.tabs.sendMessage(tab.id, { t: 'thanos-get-loop-status' }, (r) => {
+    if (chrome.runtime.lastError || !r || !r.ok) return;
+    const st = r.status || {};
+    const recBtn = $('btnRecLoop');
+    const stopBtn = $('btnStopLoop');
+    const hint = $('loopHint');
+    if (st.recording) {
+      recBtn.classList.add('hidden');
+      stopBtn.classList.remove('hidden');
+      const sec = ((st.elapsedMs || 0) / 1000).toFixed(1);
+      const maxS = ((st.targetMs || 5000) / 1000).toFixed(0);
+      hint.textContent = 'Recording loop: ' + sec + 's / ' + maxS + 's (' + (st.frames || 0) + ' frames)';
+    } else {
+      recBtn.classList.remove('hidden');
+      stopBtn.classList.add('hidden');
+      if (st.frames > 1) {
+        hint.textContent = 'Loop ready (' + st.frames + ' frames) — select "Attentive Loop" above to play';
+      } else {
+        hint.textContent = 'Record yourself nodding while stepping away';
+      }
+    }
+  });
+}
+
+/* ---------- tabs ---------- */
+
+function initTabs() {
+  const btns = document.querySelectorAll('.tab');
+  const panes = document.querySelectorAll('.tab-pane');
+  const activate = (name) => {
+    btns.forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+    panes.forEach((p) => p.classList.toggle('active', p.dataset.pane === name));
+    try { localStorage.setItem('thanos_active_tab', name); } catch (e) {}
+  };
+  btns.forEach((b) => b.addEventListener('click', () => activate(b.dataset.tab)));
+  let saved = 'feed';
+  try { saved = localStorage.getItem('thanos_active_tab') || 'feed'; } catch (e) {}
+  if (![...btns].some((b) => b.dataset.tab === saved)) saved = 'feed';
+  activate(saved);
+}
+
 /* ---------- init ---------- */
 
 async function init() {
+  initTabs();
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   tab = tabs[0] || null;
 
@@ -70,46 +116,30 @@ async function init() {
 
   const blocked = !origin || /^(chrome|edge|brave|vivaldi|opera|about|chrome-extension):/.test(origin);
   if (blocked) {
-    $('siteOrigin').textContent = 'N/A on browser pages';
+    $('siteOriginHint').textContent = 'Site: N/A on browser pages';
     $('siteRow').style.opacity = '.45';
     $('btnSnap').disabled = true;
     $('btnRestore').disabled = true;
+    $('btnFreeze').disabled = true;
   } else {
-    $('siteOrigin').textContent = origin;
+    $('siteOriginHint').textContent = 'Site: ' + origin;
   }
 
   const cfg = await getCfg();
 
-  // bind
+  // Header & quick strip
   $('enabled').checked = cfg.enabled !== false;
   $('siteOn').checked = !blocked && !(cfg.sitePrefs && cfg.sitePrefs[origin] && cfg.sitePrefs[origin].enabled === false);
-  $('snapDetect').checked = cfg.snapDetect !== false;
-  $('sensitivity').value = cfg.sensitivity || 'medium';
-  $('dissolveMs').value = cfg.dissolveMs || 2400;
-  $('dissolveVal').textContent = ((cfg.dissolveMs || 2400) / 1000).toFixed(1) + 's';
-  $('particles').value = cfg.particles || 'high';
-  $('autoRestoreMin').value = String(cfg.autoRestoreMin || 0);
-  $('bgSolid').value = cfg.bgSolid || '#2a1a4a';
-  $('bgPreset').value = cfg.bgPreset || 'space';
+  $('btnFreeze').classList.toggle('on', !!cfg.freezeOn);
 
-  $('slowVideoOn').checked = !!cfg.slowVideoOn;
-  $('slowDelayMs').value = cfg.slowDelayMs || 900;
-  $('slowDelayVal').textContent = ((cfg.slowDelayMs || 900) / 1000).toFixed(2).replace(/0$/, '') + 's';
-  $('slowLevel').value = cfg.slowLevel || 'medium';
-  document.querySelectorAll('input[name=audioMode]').forEach((r) => {
-    r.checked = (r.value === (cfg.audioMode || 'normal'));
-  });
-
+  // Feed & loop
   document.querySelectorAll('input[name=feedMode]').forEach((r) => {
     r.checked = (r.value === (cfg.feedMode || 'camera'));
   });
+  $('loopDurationSec').value = String(cfg.loopDurationSec !== undefined ? cfg.loopDurationSec : 5);
+  $('loopQuality').value = cfg.loopQuality || '480p';
+  $('loopPingPong').checked = cfg.loopPingPong !== false;
 
-  document.querySelectorAll('input[name=effectMode]').forEach((r) => {
-    r.checked = (r.value === (cfg.effectMode || 'dust'));
-  });
-  document.querySelectorAll('input[name=bgMode]').forEach((r) => {
-    r.checked = (r.value === (cfg.bgMode || 'none'));
-  });
   selectedTarget = cfg.mirrorTarget || 'auto';
   transformState = {
     mirrorFlipH: !!cfg.mirrorFlipH,
@@ -118,10 +148,62 @@ async function init() {
   };
   refreshTransformButtons();
   refreshMirrorBox(cfg.feedMode || 'camera', selectedTarget);
+
+  // Effects tab
+  $('facePrivacy').value = cfg.facePrivacy || 'none';
+  $('faceEmoji').value = cfg.faceEmoji || '😎';
+  $('faceEmoji').classList.toggle('hidden', $('facePrivacy').value !== 'emoji');
+  $('brbMode').value = cfg.brbMode || 'none';
+  $('brbText').value = cfg.brbText || 'Reconnecting...';
+  $('brbCustomRow').classList.toggle('hidden', $('brbMode').value !== 'custom');
+
+  document.querySelectorAll('input[name=effectMode]').forEach((r) => {
+    r.checked = (r.value === (cfg.effectMode || 'dust'));
+  });
+  $('dissolveMs').value = cfg.dissolveMs || 2400;
+  $('dissolveVal').textContent = ((cfg.dissolveMs || 2400) / 1000).toFixed(1) + 's';
+  $('particles').value = cfg.particles || 'high';
+  $('autoRestoreMin').value = String(cfg.autoRestoreMin || 0);
+  $('bgSolid').value = cfg.bgSolid || '#2a1a4a';
+  $('bgPreset').value = cfg.bgPreset || 'space';
+  document.querySelectorAll('input[name=bgMode]').forEach((r) => {
+    r.checked = (r.value === (cfg.bgMode || 'none'));
+  });
   refreshPreview(cfg);
   refreshVideoPreview(cfg.customVideoMeta);
 
-  // events
+  // Lag / Glitch tab
+  $('slowVideoOn').checked = !!cfg.slowVideoOn;
+  $('audioGlitchOn').checked = !!(cfg.audioGlitchOn || cfg.audioMode === 'glitch');
+  $('slowDelayMs').value = cfg.slowDelayMs || 900;
+  $('slowDelayVal').textContent = ((cfg.slowDelayMs || 900) / 1000).toFixed(2).replace(/0$/, '') + 's';
+  $('slowLevel').value = cfg.slowLevel || 'medium';
+
+  // Mic FX tab
+  $('micSilent').checked = !!(cfg.micSilent || cfg.audioMode === 'silent');
+  document.querySelectorAll('input[name=voiceEffect]').forEach((r) => {
+    r.checked = (r.value === (cfg.voiceEffect || 'none'));
+  });
+  document.querySelectorAll('input[name=ambientSound]').forEach((r) => {
+    r.checked = (r.value === (cfg.ambientSound || 'none'));
+  });
+  $('ambientVol').value = cfg.ambientVol || 35;
+  $('ambientVolVal').textContent = (cfg.ambientVol || 35) + '%';
+  $('snapDetect').checked = cfg.snapDetect !== false;
+  $('sensitivity').value = cfg.sensitivity || 'medium';
+
+  // Cam & UI tab
+  $('camZoom').value = String(cfg.camZoom || 1.0);
+  $('camZoomVal').textContent = Number(cfg.camZoom || 1.0).toFixed(1) + '×';
+  $('camBrightness').value = cfg.camBrightness || 100;
+  $('camBrightVal').textContent = (cfg.camBrightness || 100) + '%';
+  $('camContrast').value = cfg.camContrast || 100;
+  $('camContVal').textContent = (cfg.camContrast || 100) + '%';
+  $('camFilter').value = cfg.camFilter || 'none';
+  $('floatingBar').checked = cfg.floatingBar !== false;
+
+  /* ---------- Event Listeners ---------- */
+
   $('enabled').addEventListener('change', (e) => save({ enabled: e.target.checked }));
   $('siteOn').addEventListener('change', (e) => {
     if (blocked) return;
@@ -132,15 +214,20 @@ async function init() {
     });
   });
 
-  $('snapDetect').addEventListener('change', (e) => save({ snapDetect: e.target.checked }));
-  $('sensitivity').addEventListener('change', (e) => save({ sensitivity: e.target.value }));
-  $('dissolveMs').addEventListener('input', (e) => {
-    $('dissolveVal').textContent = (e.target.value / 1000).toFixed(1) + 's';
-    save({ dissolveMs: e.target.value | 0 });
+  $('btnSnap').addEventListener('click', () => {
+    sendCmd('snap').catch(() => toast('Open a call page with camera first'));
   });
-  $('particles').addEventListener('change', (e) => save({ particles: e.target.value }));
-  $('autoRestoreMin').addEventListener('change', (e) => save({ autoRestoreMin: e.target.value | 0 }));
+  $('btnRestore').addEventListener('click', () => {
+    sendCmd('restore').catch(() => toast('Open a call page with camera first'));
+  });
+  $('btnFreeze').addEventListener('click', () => {
+    const next = !$('btnFreeze').classList.contains('on');
+    $('btnFreeze').classList.toggle('on', next);
+    save({ freezeOn: next });
+    toast(next ? 'Frame frozen' : 'Frame unfrozen');
+  });
 
+  // Feed mode
   document.querySelectorAll('input[name=feedMode]').forEach((r) => {
     r.addEventListener('change', () => {
       if (!r.checked) return;
@@ -153,9 +240,7 @@ async function init() {
   });
   $('btnPickDisplay').addEventListener('click', () => {
     save({ feedMode: 'display' });
-    document.querySelectorAll('input[name=feedMode]').forEach((r) => {
-      r.checked = (r.value === 'display');
-    });
+    document.querySelectorAll('input[name=feedMode]').forEach((r) => { r.checked = (r.value === 'display'); });
     refreshMirrorBox('display', selectedTarget);
     sendCmd('pick-display')
       .then(() => window.close())
@@ -170,6 +255,35 @@ async function init() {
   $('btnPickTileSub').addEventListener('click', triggerTilePick);
   $('btnRefreshVideos').addEventListener('click', () => scanPageVideos(true));
 
+  // Loop recorder
+  $('loopDurationSec').addEventListener('change', (e) => save({ loopDurationSec: e.target.value | 0 }));
+  $('loopQuality').addEventListener('change', (e) => save({ loopQuality: e.target.value }));
+  $('loopPingPong').addEventListener('change', (e) => save({ loopPingPong: e.target.checked }));
+  $('btnRecLoop').addEventListener('click', () => {
+    sendCmd('start-loop-rec')
+      .then(() => { pollLoopStatus(); toast('Recording loop...'); })
+      .catch(() => toast('Open a call tab with camera first'));
+  });
+  $('btnStopLoop').addEventListener('click', () => {
+    sendCmd('stop-loop-rec')
+      .then(() => {
+        document.querySelectorAll('input[name=feedMode]').forEach((r) => { r.checked = (r.value === 'loop'); });
+        pollLoopStatus();
+        toast('Loop saved & playing');
+      })
+      .catch(() => {});
+  });
+  $('btnClearLoop').addEventListener('click', () => {
+    sendCmd('clear-loop')
+      .then(() => {
+        document.querySelectorAll('input[name=feedMode]').forEach((r) => { r.checked = (r.value === 'camera'); });
+        pollLoopStatus();
+        toast('Loop cleared');
+      })
+      .catch(() => toast('Cleared'));
+  });
+
+  // Flip / rotate
   $('btnFlipH').addEventListener('click', () => {
     transformState.mirrorFlipH = !transformState.mirrorFlipH;
     save({ mirrorFlipH: transformState.mirrorFlipH });
@@ -192,38 +306,33 @@ async function init() {
     toast('Orientation reset');
   });
 
-  $('slowVideoOn').addEventListener('change', (e) => save({ slowVideoOn: e.target.checked }));
-  $('slowDelayMs').addEventListener('input', (e) => {
-    const ms = e.target.value | 0;
-    $('slowDelayVal').textContent = (ms / 1000).toFixed(2).replace(/0$/, '') + 's';
-    save({ slowDelayMs: ms });
+  // Effects tab
+  $('facePrivacy').addEventListener('change', (e) => {
+    $('faceEmoji').classList.toggle('hidden', e.target.value !== 'emoji');
+    save({ facePrivacy: e.target.value });
   });
-  $('slowLevel').addEventListener('change', (e) => save({ slowLevel: e.target.value }));
-  document.querySelectorAll('input[name=audioMode]').forEach((r) => {
-    r.addEventListener('change', () => {
-      if (!r.checked) return;
-      save({ audioMode: r.value });
-      if (r.value === 'silent') toast('Mic open, 0 audio sent');
-      else if (r.value === 'glitch') toast('Slow Internet Voice ON');
-      else toast('Normal mic audio');
-    });
+  $('faceEmoji').addEventListener('change', (e) => save({ faceEmoji: e.target.value }));
+  $('brbMode').addEventListener('change', (e) => {
+    $('brbCustomRow').classList.toggle('hidden', e.target.value !== 'custom');
+    save({ brbMode: e.target.value });
   });
+  $('brbText').addEventListener('input', (e) => save({ brbText: e.target.value }));
 
   document.querySelectorAll('input[name=effectMode]').forEach((r) => {
     r.addEventListener('change', () => { if (r.checked) save({ effectMode: r.value }); });
   });
+  $('dissolveMs').addEventListener('input', (e) => {
+    $('dissolveVal').textContent = (e.target.value / 1000).toFixed(1) + 's';
+    save({ dissolveMs: e.target.value | 0 });
+  });
+  $('particles').addEventListener('change', (e) => save({ particles: e.target.value }));
+  $('autoRestoreMin').addEventListener('change', (e) => save({ autoRestoreMin: e.target.value | 0 }));
+
   document.querySelectorAll('input[name=bgMode]').forEach((r) => {
     r.addEventListener('change', () => { if (r.checked) save({ bgMode: r.value }); });
   });
   $('bgPreset').addEventListener('change', (e) => save({ bgPreset: e.target.value, bgMode: 'preset' }));
   $('bgSolid').addEventListener('input', (e) => save({ bgSolid: e.target.value, bgMode: 'solid' }));
-
-  $('btnSnap').addEventListener('click', () => {
-    sendCmd('snap').catch(() => toast('Open a call page with camera first'));
-  });
-  $('btnRestore').addEventListener('click', () => {
-    sendCmd('restore').catch(() => toast('Open a call page with camera first'));
-  });
 
   $('btnPick').addEventListener('click', () => $('fileInput').click());
   $('fileInput').addEventListener('change', onPickImage);
@@ -252,13 +361,74 @@ async function init() {
     });
   });
 
+  // Lag / Glitch tab
+  $('slowVideoOn').addEventListener('change', (e) => save({ slowVideoOn: e.target.checked }));
+  $('audioGlitchOn').addEventListener('change', (e) => save({ audioGlitchOn: e.target.checked }));
+  $('slowDelayMs').addEventListener('input', (e) => {
+    const ms = e.target.value | 0;
+    $('slowDelayVal').textContent = (ms / 1000).toFixed(2).replace(/0$/, '') + 's';
+    save({ slowDelayMs: ms });
+  });
+  $('slowLevel').addEventListener('change', (e) => save({ slowLevel: e.target.value }));
+
+  // Mic FX tab
+  $('micSilent').addEventListener('change', (e) => {
+    save({ micSilent: e.target.checked });
+    toast(e.target.checked ? 'Mic open, 0 audio sent' : 'Mic audio active');
+  });
+  document.querySelectorAll('input[name=voiceEffect]').forEach((r) => {
+    r.addEventListener('change', () => { if (r.checked) save({ voiceEffect: r.value }); });
+  });
+  document.querySelectorAll('input[name=ambientSound]').forEach((r) => {
+    r.addEventListener('change', () => { if (r.checked) save({ ambientSound: r.value }); });
+  });
+  $('ambientVol').addEventListener('input', (e) => {
+    const v = e.target.value | 0;
+    $('ambientVolVal').textContent = v + '%';
+    save({ ambientVol: v });
+  });
+  $('snapDetect').addEventListener('change', (e) => save({ snapDetect: e.target.checked }));
+  $('sensitivity').addEventListener('change', (e) => save({ sensitivity: e.target.value }));
+
+  // Cam & UI tab
+  $('camZoom').addEventListener('input', (e) => {
+    const z = parseFloat(e.target.value) || 1;
+    $('camZoomVal').textContent = z.toFixed(1) + '×';
+    save({ camZoom: z });
+  });
+  $('camBrightness').addEventListener('input', (e) => {
+    const b = e.target.value | 0;
+    $('camBrightVal').textContent = b + '%';
+    save({ camBrightness: b });
+  });
+  $('camContrast').addEventListener('input', (e) => {
+    const c = e.target.value | 0;
+    $('camContVal').textContent = c + '%';
+    save({ camContrast: c });
+  });
+  $('camFilter').addEventListener('change', (e) => save({ camFilter: e.target.value }));
+  $('btnResetCam').addEventListener('click', () => {
+    $('camZoom').value = '1.0'; $('camZoomVal').textContent = '1.0×';
+    $('camBrightness').value = '100'; $('camBrightVal').textContent = '100%';
+    $('camContrast').value = '100'; $('camContVal').textContent = '100%';
+    $('camFilter').value = 'none';
+    save({ camZoom: 1.0, camBrightness: 100, camContrast: 100, camFilter: 'none' });
+    toast('Camera adjustments reset');
+  });
+  $('floatingBar').addEventListener('change', (e) => save({ floatingBar: e.target.checked }));
+
   $('btnTest').addEventListener('click', () => {
     chrome.tabs.create({ url: chrome.runtime.getURL('test.html') });
     window.close();
   });
+  $('btnFeedback').addEventListener('click', () => {
+    chrome.tabs.create({ url: chrome.runtime.getURL('feedback.html') });
+    window.close();
+  });
 
   pollStatus();
-  setInterval(pollStatus, 800);
+  pollLoopStatus();
+  setInterval(() => { pollStatus(); pollLoopStatus(); }, 700);
 }
 
 /* ---------- custom image ---------- */
@@ -270,7 +440,6 @@ function onPickImage(e) {
   reader.onload = () => {
     const img = new Image();
     img.onload = () => {
-      // Downscale to max 1280px wide for compact storage.
       const scale = Math.min(1, 1280 / img.width);
       const c = document.createElement('canvas');
       c.width = Math.round(img.width * scale);
@@ -388,11 +557,7 @@ function scanPageVideos(showToast, savedTarget) {
       return;
     }
     const remote = (r.videos || []).filter((v) => !v.isSelf && v.ready);
-    if (selectedTarget !== 'auto' && !remote.some((v) => v.id === selectedTarget)) {
-      // Keep selection if user just picked it or fall back gracefully in UI display
-    }
     renderVideoGrid(remote);
-
     $('mirrorHint').textContent = remote.length
       ? (remote.length + ' participant / screen feed' + (remote.length > 1 ? 's' : '') + ' found — click one to mirror')
       : 'No remote feed detected yet (try "Click Tile" or "Pick Tab / Screen")';
@@ -456,18 +621,10 @@ function onPickVideo(e) {
       };
       if (videoPickPurpose === 'feed') {
         next.feedMode = 'custom-video';
-        $('slowVideoOn').checked = !!cfg.slowVideoOn;
-  $('slowDelayMs').value = cfg.slowDelayMs || 900;
-  $('slowDelayVal').textContent = ((cfg.slowDelayMs || 900) / 1000).toFixed(2).replace(/0$/, '') + 's';
-  $('slowLevel').value = cfg.slowLevel || 'medium';
-  document.querySelectorAll('input[name=audioMode]').forEach((r) => {
-    r.checked = (r.value === (cfg.audioMode || 'normal'));
-  });
-
-  document.querySelectorAll('input[name=feedMode]').forEach((r) => {
+        document.querySelectorAll('input[name=feedMode]').forEach((r) => {
           r.checked = (r.value === 'custom-video');
         });
-        refreshMirrorBox('custom-video', 'auto');
+        refreshMirrorBox('custom-video', selectedTarget);
       } else {
         next.bgMode = 'custom-video';
         document.querySelectorAll('input[name=bgMode]').forEach((r) => {

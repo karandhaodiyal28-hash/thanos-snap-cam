@@ -12,6 +12,25 @@ using the standard camera API.
 
 ---
 
+## What's new in v1.5
+
+- **Clean 5-Tab Popup UI (`Feed`, `Effects`, `Lag`, `Mic FX`, `Cam`):**
+  reorganized controls with zero clutter.
+- **Attentive Loop Recorder:** record yourself sitting/nodding (configurable
+  `Auto` manual stop or `3s–15s` duration, `480p`/`720p` size, seamless
+  ping-pong loop) and play it continuously.
+- **Instant Freeze Frame & BRB Overlay:** freeze your last frame (`Alt+Shift+F`)
+  or show a spinning `Reconnecting...` / `Low Bandwidth` / custom BRB overlay.
+- **Composable Voice Changer & Ambient Sounds:** real-time `Deep Voice`,
+  `High-Pitch`, `Robot`, `Echo`, plus procedural `Keyboard Typing`, `Soft Rain`,
+  and `Room Fan` background sounds — all combinable with **Slow Internet Voice
+  Glitch** ("atak-atak ke") and **Zero-Noise Silent Mic** (`Alt+Shift+M`).
+- **Face Privacy & Webcam Adjustments:** blur/pixelate/emoji mask over your
+  face, plus crop zoom, brightness, contrast, and color filters (`B&W`,
+  `Cinema`, `Warm`).
+- **On-Page Floating Quick Bar & Uninstall Feedback Page:** draggable quick
+  pill on calls + `feedback.html` uninstall feedback form.
+
 ## What's new in v1.4
 
 - **Slow Internet / Glitch Effect (Video + Voice):** simulate realistic

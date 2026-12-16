@@ -24,6 +24,10 @@
     if (d.targetId) up.mirrorTarget = d.targetId;
     chrome.storage.local.set(up);
   });
+  window.addEventListener('thanos-patch-cfg', (e) => {
+    const d = e && e.detail;
+    if (d && typeof d === 'object') chrome.storage.local.set(d);
+  });
   pushCfg();
   setTimeout(pushCfg, 300); // engine announces readiness with retries
 
@@ -56,6 +60,8 @@
   // Engine status -> UI
   const MAP = {
     armed: ['Camera on - armed', 'on'],
+    frozen: ['Frame FROZEN', 'gone'],
+    looping: ['Playing Attentive Loop', 'on'],
     mirroring: ['Mirroring host video', 'on'],
     'mirror-wait': ['Waiting for host video', 'gone'],
     displaying: ['Sharing Tab / Screen', 'on'],
@@ -132,19 +138,57 @@
     });
   });
   $('micSilent').addEventListener('click', () => {
-    chrome.storage.local.get('audioMode', (s) => {
-      const next = s.audioMode === 'silent' ? 'normal' : 'silent';
-      chrome.storage.local.set({ audioMode: next });
-      $('micSilent').textContent = next === 'silent' ? 'Zero-Noise Silent: ON' : 'Zero-Noise Silent Mic';
-      $('micGlitch').textContent = 'Slow Internet Voice';
+    chrome.storage.local.get('micSilent', (s) => {
+      const next = !s.micSilent;
+      chrome.storage.local.set({ micSilent: next });
+      $('micSilent').textContent = next ? 'Zero-Noise Silent: ON' : 'Zero-Noise Silent Mic';
     });
   });
   $('micGlitch').addEventListener('click', () => {
-    chrome.storage.local.get('audioMode', (s) => {
-      const next = s.audioMode === 'glitch' ? 'normal' : 'glitch';
-      chrome.storage.local.set({ audioMode: next });
-      $('micGlitch').textContent = next === 'glitch' ? 'Slow Internet Voice: ON' : 'Slow Internet Voice';
-      $('micSilent').textContent = 'Zero-Noise Silent Mic';
+    chrome.storage.local.get('audioGlitchOn', (s) => {
+      const next = !s.audioGlitchOn;
+      chrome.storage.local.set({ audioGlitchOn: next });
+      $('micGlitch').textContent = next ? 'Slow Internet Voice: ON' : 'Slow Internet Voice';
+    });
+  });
+  $('freezeBtn').addEventListener('click', () => {
+    chrome.storage.local.get('freezeOn', (s) => {
+      const next = !s.freezeOn;
+      chrome.storage.local.set({ freezeOn: next });
+      $('freezeBtn').textContent = next ? 'Freeze: ON' : '❄ Freeze';
+    });
+  });
+  $('recLoopBtn').addEventListener('click', () => {
+    if (window.__THANOS_API__ && window.__THANOS_API__.startLoop) {
+      window.__THANOS_API__.startLoop();
+    }
+  });
+  $('faceBlurBtn').addEventListener('click', () => {
+    chrome.storage.local.get('facePrivacy', (s) => {
+      const next = s.facePrivacy === 'blur' ? 'none' : 'blur';
+      chrome.storage.local.set({ facePrivacy: next });
+      $('faceBlurBtn').textContent = next === 'blur' ? 'Face Blur: ON' : '🎭 Face Blur';
+    });
+  });
+  $('brbBtn').addEventListener('click', () => {
+    chrome.storage.local.get('brbMode', (s) => {
+      const next = s.brbMode === 'reconnect' ? 'none' : 'reconnect';
+      chrome.storage.local.set({ brbMode: next });
+      $('brbBtn').textContent = next === 'reconnect' ? 'BRB: ON' : 'BRB Overlay';
+    });
+  });
+  $('voiceDeepBtn').addEventListener('click', () => {
+    chrome.storage.local.get('voiceEffect', (s) => {
+      const next = s.voiceEffect === 'deep' ? 'none' : 'deep';
+      chrome.storage.local.set({ voiceEffect: next });
+      $('voiceDeepBtn').textContent = next === 'deep' ? 'Deep Voice: ON' : 'Deep Voice';
+    });
+  });
+  $('ambTypeBtn').addEventListener('click', () => {
+    chrome.storage.local.get('ambientSound', (s) => {
+      const next = s.ambientSound === 'typing' ? 'none' : 'typing';
+      chrome.storage.local.set({ ambientSound: next });
+      $('ambTypeBtn').textContent = next === 'typing' ? 'Typing Ambient: ON' : 'Typing Ambient';
     });
   });
 

@@ -7,209 +7,359 @@
 <body>
   <header>
     <img src="../assets/icon48.png" alt="">
-    <div class="title">
+    <div class="title grow">
       <h1>Thanos Snap Cam</h1>
       <span id="status" class="status st-idle">Checking&hellip;</span>
     </div>
+    <div class="hdr-switches">
+      <label class="mini-sw" title="Master Enable"><input type="checkbox" id="enabled"><span>ALL</span></label>
+      <label class="mini-sw" id="siteRow" title="Enable on this site"><input type="checkbox" id="siteOn"><span id="siteBadge">SITE</span></label>
+    </div>
   </header>
 
-  <main>
-    <!-- Site / master -->
-    <section class="card">
-      <div class="row">
-        <div class="grow">
-          <div class="label">Effect enabled (global)</div>
-          <div class="hint">Arms the extension on every site</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="enabled"><span></span></label>
-      </div>
-      <div class="row" id="siteRow">
-        <div class="grow">
-          <div class="label">On this site</div>
-          <div class="hint" id="siteOrigin">-</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="siteOn"><span></span></label>
-      </div>
-    </section>
+  <div class="quick-strip">
+    <button id="btnSnap" class="btn snap" type="button">&#128074; SNAP!</button>
+    <button id="btnRestore" class="btn restore" type="button">&#8634; Back</button>
+    <button id="btnFreeze" class="btn toggle-pill" type="button" title="Freeze exact current frame (Alt+Shift+F)">&#10052; Freeze</button>
+  </div>
 
-    <!-- Camera feed source -->
-    <section class="card">
-      <div class="label big">Camera Feed</div>
-      <div class="radios col">
-        <label class="radio"><input type="radio" name="feedMode" value="camera"><span>My camera (normal + snap effects)</span></label>
-        <label class="radio"><input type="radio" name="feedMode" value="mirror"><span>Mirror any participant / screen</span>
-          <button id="btnPickTile" class="btn tiny" type="button" title="Click any video tile directly on the call page">Pick on Page</button>
-        </label>
-        <label class="radio"><input type="radio" name="feedMode" value="display"><span>Pick Tab / Screen (other tab or app)</span>
-          <button id="btnPickDisplay" class="btn tiny" type="button">Select&hellip;</button>
-        </label>
-        <label class="radio"><input type="radio" name="feedMode" value="custom-video"><span>My video (replaces my face)</span>
-          <button id="btnPickVideoFeed" class="btn tiny" type="button">Choose&hellip;</button>
-        </label>
-      </div>
-      <div id="mirrorBox" class="subbox hidden">
-        <div class="row">
-          <div class="grow"><div class="label">Select participant / screen</div></div>
-          <button id="btnRefreshVideos" class="btn tiny" type="button" title="Rescan call participants">&#8635; Scan</button>
-          <button id="btnPickTileSub" class="btn tiny" type="button" title="Click directly on any video tile on the call">&#127919; Click Tile</button>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="feed" type="button">&#127909; Feed</button>
+    <button class="tab" data-tab="effects" type="button">&#10024; Effects</button>
+    <button class="tab" data-tab="lag" type="button">&#128225; Lag</button>
+    <button class="tab" data-tab="mic" type="button">&#127897; Mic FX</button>
+    <button class="tab" data-tab="cam" type="button">&#9881; Cam</button>
+  </nav>
+
+  <main>
+    <!-- TAB 1: FEED -->
+    <section class="tab-pane active" data-pane="feed">
+      <section class="card">
+        <div class="label big">Camera Feed Source</div>
+        <div class="radios col">
+          <label class="radio"><input type="radio" name="feedMode" value="camera"><span>My camera (normal + effects)</span></label>
+          <label class="radio"><input type="radio" name="feedMode" value="mirror"><span>Mirror any participant / screen</span>
+            <button id="btnPickTile" class="btn tiny" type="button" title="Click any tile directly on call page">Pick on Page</button>
+          </label>
+          <label class="radio"><input type="radio" name="feedMode" value="display"><span>Pick Tab / Screen (other tab/app)</span>
+            <button id="btnPickDisplay" class="btn tiny" type="button">Select&hellip;</button>
+          </label>
+          <label class="radio"><input type="radio" name="feedMode" value="custom-video"><span>My video (replaces my face)</span>
+            <button id="btnPickVideoFeed" class="btn tiny" type="button">Choose&hellip;</button>
+          </label>
+          <label class="radio"><input type="radio" name="feedMode" value="loop"><span>Attentive Loop (recorded clip)</span></label>
         </div>
-        <div id="videoGrid" class="vgrid"></div>
-        <div class="hint" id="mirrorHint">Pick anyone from the grid or click a tile directly on the call</div>
-      </div>
-      <div class="subbox">
+
+        <div id="mirrorBox" class="subbox hidden">
+          <div class="row">
+            <div class="grow"><div class="label">Participants &amp; Screens</div></div>
+            <button id="btnRefreshVideos" class="btn tiny" type="button">&#8635; Scan</button>
+            <button id="btnPickTileSub" class="btn tiny" type="button">&#127919; Click Tile</button>
+          </div>
+          <div id="videoGrid" class="vgrid"></div>
+          <div class="hint" id="mirrorHint">Pick anyone from grid or click directly on call</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="label big">Attentive Loop Recorder</div>
+        <div class="row">
+          <div class="grow"><div class="label">Duration</div></div>
+          <select id="loopDurationSec">
+            <option value="0">Auto (manual stop, max 20s)</option>
+            <option value="3">3 seconds</option>
+            <option value="5">5 seconds</option>
+            <option value="8">8 seconds</option>
+            <option value="10">10 seconds</option>
+            <option value="15">15 seconds</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Loop Video Size</div></div>
+          <select id="loopQuality">
+            <option value="480p">Compact (480p)</option>
+            <option value="720p">HD (720p)</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Seamless Ping-Pong</div><div class="hint">Smooth forward-reverse loop (no jump cut)</div></div>
+          <label class="switch"><input type="checkbox" id="loopPingPong"><span></span></label>
+        </div>
+        <div class="actions">
+          <button id="btnRecLoop" class="btn snap" type="button">&#9210; Record Loop</button>
+          <button id="btnStopLoop" class="btn restore hidden" type="button">&#9209; Stop</button>
+          <button id="btnClearLoop" class="btn tiny danger" type="button">Clear</button>
+        </div>
+        <div class="hint center" id="loopHint">Record yourself nodding while stepping away</div>
+      </section>
+
+      <section class="card">
         <div class="row">
           <div class="grow"><div class="label">Flip / Rotate</div></div>
-          <button id="btnFlipH" class="btn tiny toggle" type="button" title="Mirror horizontally (left-right)">&#8596; Flip H</button>
-          <button id="btnFlipV" class="btn tiny toggle" type="button" title="Flip vertically (upside-down)">&#8597; Flip V</button>
-          <button id="btnRotate" class="btn tiny toggle" type="button" title="Rotate 90 degrees">&#8635; 0&deg;</button>
+          <button id="btnFlipH" class="btn tiny toggle" type="button">&#8596; Flip H</button>
+          <button id="btnFlipV" class="btn tiny toggle" type="button">&#8597; Flip V</button>
+          <button id="btnRotate" class="btn tiny toggle" type="button">&#8635; 0&deg;</button>
           <button id="btnResetTransform" class="btn tiny" type="button">Reset</button>
         </div>
-        <div class="hint">Meet flips your own preview locally; use Flip H/V if others see it upside-down or backwards.</div>
-      </div>
+        <div class="hint">Meet mirrors your own self-view locally; toggle Flip H/V if needed.</div>
+      </section>
     </section>
 
-    <!-- Slow Internet Glitch & Zero-Noise Mic -->
-    <section class="card">
-      <div class="label big">Slow Internet Glitch &amp; Mic</div>
-      <div class="row">
-        <div class="grow">
-          <div class="label">Slow Internet Video</div>
-          <div class="hint">Frame freeze, high-ping delay &amp; pixel glitch</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="slowVideoOn"><span></span></label>
-      </div>
-      <div class="row">
-        <div class="grow">
-          <div class="label">Ping / Lag Delay</div>
-          <input type="range" id="slowDelayMs" min="150" max="2500" step="50">
-        </div>
-        <span class="val" id="slowDelayVal">0.9s</span>
-      </div>
-      <div class="row">
-        <div class="grow"><div class="label">Glitch Intensity</div></div>
-        <select id="slowLevel">
-          <option value="low">Light (mild stutter)</option>
-          <option value="medium">Medium (bad Wi-Fi)</option>
-          <option value="high">Heavy (999ms ping)</option>
-        </select>
-      </div>
-      <div class="subbox">
-        <div class="label" style="margin-bottom:5px;">Mic Audio Mode</div>
-        <div class="radios col">
-          <label class="radio"><input type="radio" name="audioMode" value="normal"><span>Normal mic (real audio)</span></label>
-          <label class="radio"><input type="radio" name="audioMode" value="silent"><span>Zero-Noise Silent (mic open, 0 audio sent)</span></label>
-          <label class="radio"><input type="radio" name="audioMode" value="glitch"><span>Slow Internet Voice (high ping + lag chop)</span></label>
-        </div>
-      </div>
-    </section>
-
-    <!-- Actions -->
-    <section class="card">
-      <div class="actions">
-        <button id="btnSnap" class="btn snap">&#128074; SNAP!</button>
-        <button id="btnRestore" class="btn restore">&#8634; Come back</button>
-      </div>
-      <div class="hint center">Shortcut: <b>Alt+Shift+S</b> toggles snap / restore</div>
-    </section>
-
-    <!-- Snap sound -->
-    <section class="card">
-      <div class="row">
-        <div class="grow">
-          <div class="label">Snap sound detection</div>
-          <div class="hint">Listen via the call mic for a finger snap</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="snapDetect"><span></span></label>
-      </div>
-      <div class="row">
-        <div class="grow"><div class="label">Sensitivity</div></div>
-        <select id="sensitivity">
-          <option value="low">Low (loud snaps only)</option>
-          <option value="medium">Medium</option>
-          <option value="high">High (whisper snaps)</option>
-        </select>
-      </div>
-    </section>
-
-    <!-- Effect -->
-    <section class="card">
-      <div class="label big">Vanish style</div>
-      <div class="radios">
-        <label class="radio"><input type="radio" name="effectMode" value="dust"><span>&#127758; Thanos dust</span></label>
-        <label class="radio"><input type="radio" name="effectMode" value="fade"><span>&#10022; Fast fade</span></label>
-      </div>
-      <div class="row">
-        <div class="grow"><div class="label">Dust speed</div><input type="range" id="dissolveMs" min="800" max="4500" step="100"></div>
-        <span class="val" id="dissolveVal">2.4s</span>
-      </div>
-      <div class="row">
-        <div class="grow"><div class="label">Dust amount</div></div>
-        <select id="particles">
-          <option value="low">Low</option>
-          <option value="medium">Medium</option>
-          <option value="high">High</option>
-        </select>
-      </div>
-      <div class="row">
-        <div class="grow"><div class="label">Auto come-back</div><div class="hint">Safety net if you forget</div></div>
-        <select id="autoRestoreMin">
-          <option value="0">Off</option>
-          <option value="1">After 1 min</option>
-          <option value="2">After 2 min</option>
-          <option value="5">After 5 min</option>
-        </select>
-      </div>
-    </section>
-
-    <!-- Background -->
-    <section class="card">
-      <div class="label big">Background</div>
-      <div class="radios col">
-        <label class="radio"><input type="radio" name="bgMode" value="none"><span>None &mdash; real room (auto-filled when vanished)</span></label>
-        <label class="radio"><input type="radio" name="bgMode" value="blur"><span>Blur my room</span></label>
-        <label class="radio"><input type="radio" name="bgMode" value="preset"><span>Preset</span>
-          <select id="bgPreset" class="inline">
-            <option value="space">&#127756; Deep space</option>
-            <option value="aurora">&#127752; Aurora</option>
-            <option value="beach">&#127958; Beach</option>
+    <!-- TAB 2: EFFECTS -->
+    <section class="tab-pane" data-pane="effects">
+      <section class="card">
+        <div class="label big">Face Privacy Mask</div>
+        <div class="row">
+          <div class="grow"><div class="label">Mode</div></div>
+          <select id="facePrivacy">
+            <option value="none">Off</option>
+            <option value="blur">Blur my face</option>
+            <option value="pixel">Pixelate face</option>
+            <option value="emoji">Emoji sticker</option>
           </select>
-        </label>
-        <label class="radio"><input type="radio" name="bgMode" value="solid"><span>Solid</span>
-          <input type="color" id="bgSolid" class="inline" value="#2a1a4a">
-        </label>
-        <label class="radio"><input type="radio" name="bgMode" value="custom"><span>My image</span>
-          <button id="btnPick" class="btn tiny" type="button">Choose&hellip;</button>
-        </label>
-        <label class="radio"><input type="radio" name="bgMode" value="custom-video"><span>My video (background)</span>
-          <button id="btnPickVideoBg" class="btn tiny" type="button">Choose&hellip;</button>
-        </label>
-      </div>
-      <div id="customPreview" class="preview hidden">
-        <img id="previewImg" alt="">
-        <button id="btnClearCustom" class="btn tiny danger" type="button">Remove</button>
-      </div>
-      <div id="videoPreview" class="preview hidden">
-        <video id="previewVideo" muted loop playsinline autoplay></video>
-        <div class="grow">
-          <div class="label clip" id="videoName">Custom video</div>
-          <div class="hint" id="videoMeta">-</div>
+          <select id="faceEmoji">
+            <option value="&#128526;">&#128526;</option>
+            <option value="&#127917;">&#127917;</option>
+            <option value="&#128126;">&#128126;</option>
+            <option value="&#128374;">&#128374;</option>
+            <option value="&#129313;">&#129313;</option>
+          </select>
         </div>
-        <button id="btnClearVideo" class="btn tiny danger" type="button">Remove</button>
-      </div>
-      <input type="file" id="fileInput" accept="image/*" class="hiddenfile">
-      <input type="file" id="videoInput" accept="video/*" class="hiddenfile">
+      </section>
+
+      <section class="card">
+        <div class="label big">BRB / Status Overlay</div>
+        <div class="row">
+          <div class="grow"><div class="label">Overlay</div></div>
+          <select id="brbMode">
+            <option value="none">Off</option>
+            <option value="reconnect">Reconnecting...</option>
+            <option value="lowbw">Low Bandwidth</option>
+            <option value="custom">Custom BRB text</option>
+          </select>
+        </div>
+        <div class="row hidden" id="brbCustomRow">
+          <input type="text" id="brbText" class="txtinput" maxlength="40" placeholder="Be right back...">
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="label big">Thanos Vanish Style</div>
+        <div class="radios">
+          <label class="radio"><input type="radio" name="effectMode" value="dust"><span>&#127758; Thanos dust</span></label>
+          <label class="radio"><input type="radio" name="effectMode" value="fade"><span>&#10022; Fast fade</span></label>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Dust speed</div><input type="range" id="dissolveMs" min="800" max="4500" step="100"></div>
+          <span class="val" id="dissolveVal">2.4s</span>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Dust amount</div></div>
+          <select id="particles">
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Auto come-back</div></div>
+          <select id="autoRestoreMin">
+            <option value="0">Off</option>
+            <option value="1">After 1 min</option>
+            <option value="2">After 2 min</option>
+            <option value="5">After 5 min</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="label big">Virtual Background</div>
+        <div class="radios col">
+          <label class="radio"><input type="radio" name="bgMode" value="none"><span>None &mdash; real room auto-fill</span></label>
+          <label class="radio"><input type="radio" name="bgMode" value="blur"><span>Blur my room</span></label>
+          <label class="radio"><input type="radio" name="bgMode" value="preset"><span>Preset</span>
+            <select id="bgPreset" class="inline">
+              <option value="space">&#127756; Deep space</option>
+              <option value="aurora">&#127752; Aurora</option>
+              <option value="beach">&#127958; Beach</option>
+            </select>
+          </label>
+          <label class="radio"><input type="radio" name="bgMode" value="solid"><span>Solid</span>
+            <input type="color" id="bgSolid" class="inline" value="#2a1a4a">
+          </label>
+          <label class="radio"><input type="radio" name="bgMode" value="custom"><span>My image</span>
+            <button id="btnPick" class="btn tiny" type="button">Choose&hellip;</button>
+          </label>
+          <label class="radio"><input type="radio" name="bgMode" value="custom-video"><span>My video (background)</span>
+            <button id="btnPickVideoBg" class="btn tiny" type="button">Choose&hellip;</button>
+          </label>
+        </div>
+        <div id="customPreview" class="preview hidden">
+          <img id="previewImg" alt="">
+          <button id="btnClearCustom" class="btn tiny danger" type="button">Remove</button>
+        </div>
+        <div id="videoPreview" class="preview hidden">
+          <video id="previewVideo" muted loop playsinline autoplay></video>
+          <div class="grow">
+            <div class="label clip" id="videoName">Custom video</div>
+            <div class="hint" id="videoMeta">-</div>
+          </div>
+          <button id="btnClearVideo" class="btn tiny danger" type="button">Remove</button>
+        </div>
+        <input type="file" id="fileInput" accept="image/*" class="hiddenfile">
+        <input type="file" id="videoInput" accept="video/*" class="hiddenfile">
+      </section>
     </section>
 
-    <!-- Test page -->
-    <section class="card">
-      <button id="btnTest" class="btn wide ghost">&#127909; Open camera test page</button>
-      <div class="hint center">Try the effects without joining any call</div>
+    <!-- TAB 3: LAG / GLITCH -->
+    <section class="tab-pane" data-pane="lag">
+      <section class="card">
+        <div class="label big">Slow Internet Glitch Effect</div>
+        <div class="row">
+          <div class="grow">
+            <div class="label">Slow Internet Video</div>
+            <div class="hint">Frame freeze, slow-mo delay, pixelation &amp; packet tear</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="slowVideoOn"><span></span></label>
+        </div>
+        <div class="row">
+          <div class="grow">
+            <div class="label">Slow Internet Voice Glitch</div>
+            <div class="hint">Atak-atak ke voice, high ping &amp; packet loss chop (works with Voice FX too!)</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="audioGlitchOn"><span></span></label>
+        </div>
+        <div class="row">
+          <div class="grow">
+            <div class="label">Ping / Lag Delay</div>
+            <input type="range" id="slowDelayMs" min="150" max="2500" step="50">
+          </div>
+          <span class="val" id="slowDelayVal">0.9s</span>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Glitch Intensity</div></div>
+          <select id="slowLevel">
+            <option value="low">Light (mild stutter)</option>
+            <option value="medium">Medium (bad Wi-Fi)</option>
+            <option value="high">Heavy (999ms ping)</option>
+          </select>
+        </div>
+        <div class="hint center">Shortcut: <b>Alt+Shift+G</b> toggles Slow Internet (Video + Voice)</div>
+      </section>
+    </section>
+
+    <!-- TAB 4: MIC FX -->
+    <section class="tab-pane" data-pane="mic">
+      <section class="card">
+        <div class="label big">Zero-Noise Silent Mic</div>
+        <div class="row">
+          <div class="grow">
+            <div class="label">Keep Mic Open, Send 0 Audio</div>
+            <div class="hint">Meet/call shows mic unmuted &amp; open, zero noise leaves (Alt+Shift+M)</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="micSilent"><span></span></label>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="label big">Real-Time Voice Changer</div>
+        <div class="radios col">
+          <label class="radio"><input type="radio" name="voiceEffect" value="none"><span>Normal voice</span></label>
+          <label class="radio"><input type="radio" name="voiceEffect" value="deep"><span>Deep voice (lower pitch)</span></label>
+          <label class="radio"><input type="radio" name="voiceEffect" value="high"><span>High-pitch voice</span></label>
+          <label class="radio"><input type="radio" name="voiceEffect" value="robot"><span>Robot modulation</span></label>
+          <label class="radio"><input type="radio" name="voiceEffect" value="echo"><span>Echo / Hall</span></label>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="label big">Fake Ambient Background Sound</div>
+        <div class="radios">
+          <label class="radio"><input type="radio" name="ambientSound" value="none"><span>Off</span></label>
+          <label class="radio"><input type="radio" name="ambientSound" value="typing"><span>&#9000; Keyboard typing</span></label>
+          <label class="radio"><input type="radio" name="ambientSound" value="rain"><span>&#127783; Soft rain</span></label>
+          <label class="radio"><input type="radio" name="ambientSound" value="fan"><span>&#127744; Room fan</span></label>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Ambient volume</div><input type="range" id="ambientVol" min="10" max="100" step="5"></div>
+          <span class="val" id="ambientVolVal">35%</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <div class="grow">
+            <div class="label">Snap sound detection</div>
+            <div class="hint">Finger snap near mic triggers Thanos vanish</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="snapDetect"><span></span></label>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Sensitivity</div></div>
+          <select id="sensitivity">
+            <option value="low">Low (loud snaps)</option>
+            <option value="medium">Medium</option>
+            <option value="high">High (soft snaps)</option>
+          </select>
+        </div>
+      </section>
+    </section>
+
+    <!-- TAB 5: CAM & UI -->
+    <section class="tab-pane" data-pane="cam">
+      <section class="card">
+        <div class="label big">Webcam Adjustments</div>
+        <div class="row">
+          <div class="grow"><div class="label">Crop Zoom</div><input type="range" id="camZoom" min="1.0" max="2.2" step="0.1"></div>
+          <span class="val" id="camZoomVal">1.0&times;</span>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Brightness</div><input type="range" id="camBrightness" min="60" max="150" step="5"></div>
+          <span class="val" id="camBrightVal">100%</span>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Contrast</div><input type="range" id="camContrast" min="70" max="140" step="5"></div>
+          <span class="val" id="camContVal">100%</span>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Color Filter</div></div>
+          <select id="camFilter">
+            <option value="none">Normal</option>
+            <option value="bw">Black &amp; White</option>
+            <option value="cinema">Cinematic</option>
+            <option value="warm">Warm Glow</option>
+          </select>
+          <button id="btnResetCam" class="btn tiny" type="button">Reset</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <div class="grow">
+            <div class="label">On-Page Floating Quick Bar</div>
+            <div class="hint">Draggable mini controls on call pages</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="floatingBar"><span></span></label>
+        </div>
+        <div class="hint" id="siteOriginHint">Site: -</div>
+      </section>
+
+      <section class="card">
+        <div class="label big">Shortcuts &amp; Tools</div>
+        <div class="hint" style="margin-bottom:8px;">
+          <b>Alt+Shift+S</b> Snap &middot; <b>Alt+Shift+F</b> Freeze &middot; <b>Alt+Shift+M</b> 0-Noise Mic &middot; <b>Alt+Shift+G</b> Slow Net
+        </div>
+        <div class="actions">
+          <button id="btnTest" class="btn wide ghost" type="button">&#127909; Camera Test Page</button>
+          <button id="btnFeedback" class="btn wide ghost" type="button">&#128172; Feedback Page</button>
+        </div>
+      </section>
     </section>
   </main>
 
   <footer>
     <div class="foot-top">
-      <span>100% on-device &middot; v1.4.0</span>
+      <span>100% on-device &middot; v1.5.0</span>
       <span id="toast" class="toast"></span>
     </div>
     <div class="foot-credit">

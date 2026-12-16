@@ -10,7 +10,12 @@
   const KEYS = [
     'enabled', 'sitePrefs', 'feedMode', 'mirrorTarget',
     'mirrorFlipH', 'mirrorFlipV', 'mirrorRotate',
-    'slowVideoOn', 'audioMode', 'slowDelayMs', 'slowLevel',
+    'freezeOn', 'loopDurationSec', 'loopQuality', 'loopPingPong',
+    'slowVideoOn', 'audioGlitchOn', 'micSilent',
+    'voiceEffect', 'ambientSound', 'ambientVol',
+    'slowDelayMs', 'slowLevel',
+    'facePrivacy', 'faceEmoji', 'brbMode', 'brbText',
+    'camZoom', 'camBrightness', 'camContrast', 'camFilter', 'floatingBar',
     'snapDetect', 'sensitivity', 'bgMode', 'bgPreset',
     'bgSolid', 'bgCustom', 'customVideoVersion',
     'effectMode', 'dissolveMs', 'particles',
@@ -54,6 +59,13 @@
     } catch (err) {}
   });
 
+  window.addEventListener('thanos-patch-cfg', (e) => {
+    try {
+      const d = e && e.detail;
+      if (d && typeof d === 'object') chrome.storage.local.set(d);
+    } catch (err) {}
+  });
+
   chrome.runtime.onMessage.addListener((m, sr, resp) => {
     if (m && m.t === 'thanos-cmd') {
       try { window.dispatchEvent(new CustomEvent('thanos-cmd', { detail: String(m.action) })); } catch (e) {}
@@ -61,6 +73,25 @@
       return false;
     } else if (m && m.t === 'thanos-ping') {
       if (resp) resp({ ok: true, bridge: true });
+      return false;
+    } else if (m && m.t === 'thanos-get-loop-status') {
+      let status = { recording: false, frames: 0, elapsedMs: 0, targetMs: 0 };
+      const reqId = Math.random().toString(36).slice(2);
+      const onReply = (e) => {
+        const d = e.detail;
+        if (!d || d.reqId !== reqId) return;
+        status = d.status || status;
+      };
+      window.addEventListener('thanos-loop-reply', onReply);
+      try { window.dispatchEvent(new CustomEvent('thanos-query-loop', { detail: { reqId } })); } catch (e) {}
+      window.removeEventListener('thanos-loop-reply', onReply);
+      if (resp) {
+        if (status.armed || status.frames > 0) { resp({ ok: true, status }); return false; }
+        if (window === window.top) {
+          setTimeout(() => { try { resp({ ok: true, status }); } catch (e) {} }, 45);
+          return true;
+        }
+      }
       return false;
     } else if (m && m.t === 'thanos-get-videos') {
       let videos = [];

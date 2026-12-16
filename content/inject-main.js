@@ -34,10 +34,27 @@
     mirrorFlipH: false,
     mirrorFlipV: false,
     mirrorRotate: 0,
+    freezeOn: false,
+    loopDurationSec: 5,
+    loopQuality: '480p',
+    loopPingPong: true,
     slowVideoOn: false,
-    audioMode: 'normal',
+    audioGlitchOn: false,
+    micSilent: false,
+    voiceEffect: 'none',
+    ambientSound: 'none',
+    ambientVol: 35,
     slowDelayMs: 900,
     slowLevel: 'medium',
+    facePrivacy: 'none',
+    faceEmoji: '😎',
+    brbMode: 'none',
+    brbText: 'Reconnecting...',
+    camZoom: 1.0,
+    camBrightness: 100,
+    camContrast: 100,
+    camFilter: 'none',
+    floatingBar: true,
     snapDetect: true,
     sensitivity: 'medium',
     bgMode: 'none',
@@ -115,6 +132,28 @@
   let customVidFallback = false;
   let customVidBmp = null;
 
+  // Live attentive loop recorder state.
+  const loopRec = {
+    active: false,
+    frames: [],
+    startedAt: 0,
+    targetMs: 5000,
+    lastCap: 0,
+    capturing: false,
+    playIdx: 0,
+    dir: 1,
+    lastStep: 0,
+    capCanvas: null,
+    capCtx: null
+  };
+
+  // Smoothed face region (estimated from MediaPipe segmentation mask).
+  const faceBox = { valid: false, ts: 0, lastScan: 0, cx: 0.5, cy: 0.34, rx: 0.14, ry: 0.18, scanC: null, scanCtx: null };
+
+  // Floating quick-action pill UI on call pages.
+  let floatBar = null;
+  let floatBarCollapsed = false;
+
   /* ------------------------------------------------------------------ */
   /* Small utils                                                         */
   /* ------------------------------------------------------------------ */
@@ -143,15 +182,25 @@
     const d = e.detail || {};
     cfgReceived = true;
     Object.assign(cfg, d);
+    if (d.audioMode === 'silent' && d.micSilent === undefined) cfg.micSilent = true;
+    if (d.audioMode === 'glitch' && d.audioGlitchOn === undefined) cfg.audioGlitchOn = true;
     if (d.frameUrl) frameUrl = d.frameUrl;
     if (!bgImgKey || bgImgKey !== bgKey()) loadBgImage();
     syncCfgToFrame();
     syncCustomVideoState();
     syncSnapDetect();
     syncAudioPipes();
+    syncFloatingBar();
     if (cfg.feedMode !== 'display') hideDisplayPicker();
     else if (effEnabled() && pipes.size > 0 && !getDisplayVideoSource()) showDisplayPicker();
   });
+
+  function patchCfg(partial) {
+    Object.assign(cfg, partial);
+    try { window.dispatchEvent(new CustomEvent('thanos-patch-cfg', { detail: partial })); } catch (e) {}
+    syncAudioPipes();
+    syncFloatingBar();
+  }
 
   function bgKey() {
     return cfg.bgMode === 'preset' ? ('preset:' + cfg.bgPreset)
@@ -1166,7 +1215,7 @@
   } catch (e) {}
 
   /* ------------------------------------------------------------------ */
-  /* Audio pipeline (Normal / Zero-Noise Silent / Slow-Internet Glitch)  */
+  /* Audio pipeline (Voice FX + Ambient Synth + Glitch + Zero-Noise)    */
   /* ------------------------------------------------------------------ */
 
   const AUDIO_GLITCH_PARAMS = {
@@ -1181,7 +1230,7 @@
       try {
         if (ap.ctx.state === 'suspended') ap.ctx.resume().catch(() => {});
         const nowT = ap.ctx.currentTime;
-        if (!effEnabled() || cfg.audioMode !== 'glitch') {
+        if (!effEnabled() || !cfg.audioGlitchOn) {
           ap.delayNode.delayTime.setTargetAtTime(0, nowT, 0.02);
           ap.filterNode.frequency.setTargetAtTime(20000, nowT, 0.02);
         } else {
@@ -1209,17 +1258,45 @@
       const proc = ctx.createScriptProcessor(2048, 2, 2);
       const dest = ctx.createMediaStreamDestination();
 
+      const PITCH_BUF = 4096;
+      const ECHO_BUF = 16384;
       const ap = {
         dead: false,
         origTrack,
         ctx,
+        sr: ctx.sampleRate || 48000,
         delayNode,
         filterNode,
         proc,
+        // Pitch shifter state (granular dual-tap overlap)
+        pBuf: new Float32Array(PITCH_BUF),
+        pW: 0,
+        pPh: 0,
+        // Robot / Echo state
+        robPh: 0,
+        eBuf: new Float32Array(ECHO_BUF),
+        eIdx: 0,
+        // Ambient synth state (fan, rain, typing)
+        fanLp: 0,
+        fanPh: 0,
+        rainBp: 0,
+        rainPrev: 0,
+        typeSamplesLeft: 0,
+        typeWait: 2000,
+        typeFreq: 2400,
+        typeEnv: 0,
+        // Slow-internet packet drop / stutter state
         lastL: new Float32Array(2048),
         lastR: new Float32Array(2048),
         dropLeft: 0,
         stutterLeft: 0
+      };
+
+      const readFrac = (buf, len, idx) => {
+        const i0 = ((idx | 0) % len + len) % len;
+        const i1 = (i0 + 1) % len;
+        const f = idx - Math.floor(idx);
+        return buf[i0] * (1 - f) + buf[i1] * f;
       };
 
       proc.onaudioprocess = (ev) => {
@@ -1229,38 +1306,127 @@
         const inR = inBuf.numberOfChannels > 1 ? inBuf.getChannelData(1) : inL;
         const outL = outBuf.getChannelData(0);
         const outR = outBuf.numberOfChannels > 1 ? outBuf.getChannelData(1) : null;
+        const n = inL.length;
 
-        if (!effEnabled() || cfg.audioMode === 'normal') {
+        if (!effEnabled()) {
           outL.set(inL);
           if (outR) outR.set(inR);
           return;
         }
-        if (cfg.audioMode === 'silent') {
+        if (cfg.micSilent) {
           outL.fill(0);
           if (outR) outR.fill(0);
           return;
         }
-        // cfg.audioMode === 'glitch'
-        const lp = AUDIO_GLITCH_PARAMS[cfg.slowLevel] || AUDIO_GLITCH_PARAMS.medium;
-        if (ap.dropLeft > 0) {
-          ap.dropLeft--;
-          outL.fill(0);
-          if (outR) outR.fill(0);
-          return;
+
+        // Stage 1: Voice Changer (processes mono sum cleanly)
+        const vfx = cfg.voiceEffect || 'none';
+        const amb = cfg.ambientSound || 'none';
+        const ambGain = clamp((cfg.ambientVol | 0 || 35) / 100, 0.05, 1.0) * 0.42;
+
+        if (vfx === 'none' && amb === 'none') {
+          outL.set(inL);
+          if (outR) outR.set(inR);
+        } else {
+          const sr = ap.sr;
+          const win = 1024;
+          const rate = vfx === 'deep' ? 0.72 : (vfx === 'high' ? 1.38 : 1);
+          const echoDelay = Math.min(ECHO_BUF - 1, Math.round(sr * 0.19));
+          const robStep = (2 * Math.PI * 44) / sr;
+          const fanStep = (2 * Math.PI * 62) / sr;
+
+          for (let i = 0; i < n; i++) {
+            const x = (inL[i] + inR[i]) * 0.5;
+            let y = x;
+
+            if (vfx === 'deep' || vfx === 'high') {
+              ap.pBuf[ap.pW] = x;
+              const d1 = ap.pPh * win;
+              const d2 = ((ap.pPh + 0.5) % 1) * win;
+              const s1 = readFrac(ap.pBuf, PITCH_BUF, ap.pW - d1);
+              const s2 = readFrac(ap.pBuf, PITCH_BUF, ap.pW - d2);
+              const w1 = 1 - Math.abs(2 * ap.pPh - 1);
+              y = s1 * w1 + s2 * (1 - w1);
+              ap.pW = (ap.pW + 1) % PITCH_BUF;
+              ap.pPh = ap.pPh + (1 - rate) / win;
+              if (ap.pPh >= 1) ap.pPh -= 1;
+              else if (ap.pPh < 0) ap.pPh += 1;
+            } else if (vfx === 'robot') {
+              const mod = 0.35 + 0.65 * Math.sin(ap.robPh);
+              ap.robPh += robStep;
+              if (ap.robPh > 6.283185) ap.robPh -= 6.283185;
+              const combIdx = (ap.eIdx - 512 + ECHO_BUF) % ECHO_BUF;
+              const comb = ap.eBuf[combIdx];
+              y = Math.tanh((x * mod + comb * 0.42) * 1.4);
+              ap.eBuf[ap.eIdx] = y;
+              ap.eIdx = (ap.eIdx + 1) % ECHO_BUF;
+            } else if (vfx === 'echo') {
+              const eRead = (ap.eIdx - echoDelay + ECHO_BUF) % ECHO_BUF;
+              const wet = ap.eBuf[eRead];
+              ap.eBuf[ap.eIdx] = x + wet * 0.44;
+              ap.eIdx = (ap.eIdx + 1) % ECHO_BUF;
+              y = x * 0.85 + wet * 0.55;
+            }
+
+            // Stage 2: Procedural Ambient Noise Mixer
+            if (amb !== 'none') {
+              const wn = rand() * 2 - 1;
+              let aSig = 0;
+              if (amb === 'fan') {
+                ap.fanLp = ap.fanLp * 0.94 + wn * 0.06;
+                ap.fanPh += fanStep;
+                if (ap.fanPh > 6.283185) ap.fanPh -= 6.283185;
+                aSig = ap.fanLp * 0.85 + Math.sin(ap.fanPh) * 0.035;
+              } else if (amb === 'rain') {
+                ap.rainBp = ap.rainBp * 0.84 + wn * 0.16;
+                const drop = rand() < 0.0012 ? (rand() * 0.35) : 0;
+                aSig = (ap.rainBp - ap.rainPrev * 0.55) * 1.25 + drop;
+                ap.rainPrev = ap.rainBp;
+              } else if (amb === 'typing') {
+                if (ap.typeSamplesLeft > 0) {
+                  ap.typeSamplesLeft--;
+                  ap.typeEnv *= 0.992;
+                  aSig = ap.typeEnv * (wn * 0.55 + Math.sin(ap.typeSamplesLeft * ap.typeFreq / sr * 6.283) * 0.45);
+                } else {
+                  ap.typeWait--;
+                  if (ap.typeWait <= 0) {
+                    ap.typeSamplesLeft = Math.round(sr * (0.012 + rand() * 0.014));
+                    ap.typeEnv = 0.45 + rand() * 0.45;
+                    ap.typeFreq = 1600 + rand() * 2000;
+                    const burstPause = rand() < 0.16 ? (0.45 + rand() * 0.85) : (0.075 + rand() * 0.16);
+                    ap.typeWait = Math.round(sr * burstPause);
+                  }
+                }
+              }
+              y = clamp(y + aSig * ambGain, -0.98, 0.98);
+            }
+
+            outL[i] = y;
+            if (outR) outR[i] = y;
+          }
         }
-        if (ap.stutterLeft > 0) {
-          ap.stutterLeft--;
-          outL.set(ap.lastL);
-          if (outR) outR.set(ap.lastR);
-          return;
+
+        // Stage 3: Slow-Internet Voice Glitch ("atak-atak ke" packet drop / stutter)
+        if (cfg.audioGlitchOn) {
+          const lp = AUDIO_GLITCH_PARAMS[cfg.slowLevel] || AUDIO_GLITCH_PARAMS.medium;
+          if (ap.dropLeft > 0) {
+            ap.dropLeft--;
+            outL.fill(0);
+            if (outR) outR.fill(0);
+            return;
+          }
+          if (ap.stutterLeft > 0) {
+            ap.stutterLeft--;
+            outL.set(ap.lastL);
+            if (outR) outR.set(ap.lastR);
+            return;
+          }
+          ap.lastL.set(outL);
+          if (outR) ap.lastR.set(outR);
+          const r = rand();
+          if (r < lp.dropP) ap.dropLeft = 1 + ((rand() * lp.maxHold) | 0);
+          else if (r < lp.dropP + lp.stutterP) ap.stutterLeft = 1 + ((rand() * lp.maxHold) | 0);
         }
-        ap.lastL.set(inL);
-        ap.lastR.set(inR);
-        outL.set(inL);
-        if (outR) outR.set(inR);
-        const r = rand();
-        if (r < lp.dropP) ap.dropLeft = 1 + ((rand() * lp.maxHold) | 0);
-        else if (r < lp.dropP + lp.stutterP) ap.stutterLeft = 1 + ((rand() * lp.maxHold) | 0);
       };
 
       src.connect(delayNode);
@@ -1466,10 +1632,12 @@
     } catch (e) {}
 
     syncSnapDetect();
+    syncFloatingBar();
     report(
       cfg.feedMode === 'mirror' ? 'mirror-wait'
         : cfg.feedMode === 'display' ? (getDisplayVideoSource() ? 'displaying' : 'display-wait')
         : cfg.feedMode === 'custom-video' ? 'custom-vid'
+        : cfg.feedMode === 'loop' ? 'looping'
         : 'armed'
     );
     if (cfg.feedMode === 'display' && !getDisplayVideoSource()) showDisplayPicker();
@@ -1486,9 +1654,11 @@
       persona.mode = 'visible';
       persona.cells = null;
       particles.length = 0;
+      stopLoopRecording(false);
       stopSnapDetect();
       stopDisplayCapture();
       hideDisplayPicker();
+      syncFloatingBar();
       report('off');
     }
   }
@@ -1533,10 +1703,374 @@
       }
     }
 
+    if (loopRec.active) stepLoopCapture(now);
     for (const pipe of pipes) drawPipe(pipe, now);
 
     // Particle physics once per frame.
     if (particles.length) stepParticles(0.033);
+    updateFloatingBarStatus(now);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Attentive Loop Recorder + Face Privacy + Cam Filters + BRB Overlay  */
+  /* ------------------------------------------------------------------ */
+
+  function clearLoopFrames() {
+    loopRec.active = false;
+    loopRec.capturing = false;
+    for (let i = 0; i < loopRec.frames.length; i++) {
+      try { loopRec.frames[i].close(); } catch (e) {}
+    }
+    loopRec.frames = [];
+    loopRec.playIdx = 0;
+    loopRec.dir = 1;
+  }
+
+  function startLoopRecording() {
+    const p = pipes.values().next().value;
+    if (!p || p.video.readyState < 2) return false;
+    clearLoopFrames();
+    const durSec = cfg.loopDurationSec | 0;
+    loopRec.targetMs = durSec > 0 ? clamp(durSec, 2, 20) * 1000 : 20000;
+    loopRec.startedAt = performance.now();
+    loopRec.lastCap = 0;
+    loopRec.active = true;
+    syncFloatingBar();
+    return true;
+  }
+
+  function stopLoopRecording(autoPlay) {
+    if (!loopRec.active) return;
+    loopRec.active = false;
+    loopRec.capturing = false;
+    if (autoPlay && loopRec.frames.length >= 2) {
+      loopRec.playIdx = 0;
+      loopRec.dir = 1;
+      patchCfg({ feedMode: 'loop' });
+    }
+    syncFloatingBar();
+  }
+
+  function stepLoopCapture(now) {
+    if (!loopRec.active) return;
+    if (now - loopRec.startedAt >= loopRec.targetMs || loopRec.frames.length >= 300) {
+      stopLoopRecording(true);
+      return;
+    }
+    if (loopRec.capturing || now - loopRec.lastCap < 66) return;
+    const p = pipes.values().next().value;
+    if (!p || p.dead || p.video.readyState < 2) return;
+    loopRec.lastCap = now;
+    loopRec.capturing = true;
+    try {
+      const vw = p.video.videoWidth || 1280;
+      const vh = p.video.videoHeight || 720;
+      const maxW = cfg.loopQuality === '720p' ? 1280 : 640;
+      const sc = Math.min(1, maxW / vw);
+      const cw = Math.max(2, Math.round(vw * sc / 2) * 2);
+      const ch = Math.max(2, Math.round(vh * sc / 2) * 2);
+      if (!loopRec.capCanvas || loopRec.capCanvas.width !== cw || loopRec.capCanvas.height !== ch) {
+        loopRec.capCanvas = makeCanvas(cw, ch);
+        selfCanvases.add(loopRec.capCanvas);
+        loopRec.capCtx = loopRec.capCanvas.getContext('2d');
+      }
+      loopRec.capCtx.drawImage(p.video, 0, 0, cw, ch);
+      createImageBitmap(loopRec.capCanvas).then((bmp) => {
+        if (!loopRec.active) { try { bmp.close(); } catch (e) {} loopRec.capturing = false; return; }
+        loopRec.frames.push(bmp);
+        loopRec.capturing = false;
+      }).catch(() => { loopRec.capturing = false; });
+    } catch (e) { loopRec.capturing = false; }
+  }
+
+  function getLoopVideoFrame(now) {
+    const n = loopRec.frames.length;
+    if (!n) return null;
+    if (n === 1) return loopRec.frames[0];
+    if (now - loopRec.lastStep >= 66) {
+      loopRec.lastStep = now;
+      if (cfg.loopPingPong !== false) {
+        loopRec.playIdx += loopRec.dir;
+        if (loopRec.playIdx >= n - 1) { loopRec.playIdx = n - 1; loopRec.dir = -1; }
+        else if (loopRec.playIdx <= 0) { loopRec.playIdx = 0; loopRec.dir = 1; }
+      } else {
+        loopRec.playIdx = (loopRec.playIdx + 1) % n;
+        loopRec.dir = 1;
+      }
+    }
+    return loopRec.frames[clamp(loopRec.playIdx, 0, n - 1)] || null;
+  }
+
+  function updateFaceBox(now) {
+    if (!gMask || (now - gMaskTs > 900)) {
+      if (now - faceBox.ts > 1200) faceBox.valid = false;
+      return;
+    }
+    if (now - faceBox.lastScan < 90) return;
+    faceBox.lastScan = now;
+    try {
+      const sw = 64, sh = 36;
+      if (!faceBox.scanC) {
+        faceBox.scanC = makeCanvas(sw, sh);
+        selfCanvases.add(faceBox.scanC);
+        faceBox.scanCtx = faceBox.scanC.getContext('2d', { willReadFrequently: true });
+      }
+      faceBox.scanCtx.clearRect(0, 0, sw, sh);
+      faceBox.scanCtx.drawImage(gMask, 0, 0, sw, sh);
+      const d = faceBox.scanCtx.getImageData(0, 0, sw, sh).data;
+      let minY = sh, maxY = -1;
+      for (let y = 0; y < sh; y++) {
+        for (let x = 0; x < sw; x++) {
+          if (d[(y * sw + x) * 4] > 128) {
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (maxY <= minY) return;
+      const bodyH = maxY - minY + 1;
+      const headEndY = Math.min(sh - 1, minY + Math.max(4, Math.round(bodyH * 0.38)));
+      let sumX = 0, sumY = 0, cnt = 0, hMinX = sw, hMaxX = -1;
+      for (let y = minY; y <= headEndY; y++) {
+        for (let x = 0; x < sw; x++) {
+          if (d[(y * sw + x) * 4] > 128) {
+            sumX += x; sumY += y; cnt++;
+            if (x < hMinX) hMinX = x;
+            if (x > hMaxX) hMaxX = x;
+          }
+        }
+      }
+      if (cnt < 6) return;
+      const cx = (sumX / cnt + 0.5) / sw;
+      const cy = (sumY / cnt + 0.5) / sh;
+      const rx = clamp(((hMaxX - hMinX + 1) / sw) * 0.65, 0.08, 0.28);
+      const ry = clamp(((headEndY - minY + 1) / sh) * 0.65, 0.11, 0.34);
+      if (!faceBox.valid) {
+        faceBox.cx = cx; faceBox.cy = cy; faceBox.rx = rx; faceBox.ry = ry;
+        faceBox.valid = true;
+      } else {
+        faceBox.cx = faceBox.cx * 0.65 + cx * 0.35;
+        faceBox.cy = faceBox.cy * 0.65 + cy * 0.35;
+        faceBox.rx = faceBox.rx * 0.65 + rx * 0.35;
+        faceBox.ry = faceBox.ry * 0.65 + ry * 0.35;
+      }
+      faceBox.ts = now;
+    } catch (e) {}
+  }
+
+  function applyFacePrivacy(ctx, src, W, H, pipe) {
+    const mode = cfg.facePrivacy;
+    if (!mode || mode === 'none' || !faceBox.valid) return;
+    const cx = faceBox.cx * W;
+    const cy = faceBox.cy * H;
+    const rx = faceBox.rx * W;
+    const ry = faceBox.ry * H;
+    try {
+      if (mode === 'blur') {
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.filter = 'blur(24px)';
+        ctx.drawImage(src, 0, 0, W, H);
+        ctx.restore();
+      } else if (mode === 'pixel') {
+        if (!pipe.facePixC) {
+          pipe.facePixC = makeCanvas(16, 16);
+          pipe.facePixCtx = pipe.facePixC.getContext('2d');
+          selfCanvases.add(pipe.facePixC);
+        }
+        const x0 = clamp(Math.floor(cx - rx), 0, W - 2);
+        const y0 = clamp(Math.floor(cy - ry), 0, H - 2);
+        const pw = clamp(Math.ceil(rx * 2), 4, W - x0);
+        const ph = clamp(Math.ceil(ry * 2), 4, H - y0);
+        pipe.facePixCtx.clearRect(0, 0, 16, 16);
+        pipe.facePixCtx.drawImage(src, x0, y0, pw, ph, 0, 0, 16, 16);
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(pipe.facePixC, 0, 0, 16, 16, x0, y0, pw, ph);
+        ctx.restore();
+      } else if (mode === 'emoji') {
+        const size = Math.round(Math.max(rx, ry) * 2.25);
+        ctx.save();
+        ctx.font = size + 'px "Segoe UI Emoji", "Apple Color Emoji", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(cfg.faceEmoji || '😎', cx, cy);
+        ctx.restore();
+      }
+    } catch (e) {}
+  }
+
+  function buildCamFilter() {
+    const br = clamp(cfg.camBrightness | 0 || 100, 50, 180);
+    const ct = clamp(cfg.camContrast | 0 || 100, 50, 180);
+    const f = cfg.camFilter || 'none';
+    const parts = [];
+    if (br !== 100) parts.push('brightness(' + br + '%)');
+    if (ct !== 100) parts.push('contrast(' + ct + '%)');
+    if (f === 'bw') parts.push('grayscale(1)');
+    else if (f === 'cinema') parts.push('contrast(1.18) saturate(1.25)');
+    else if (f === 'warm') parts.push('sepia(0.28) saturate(1.18)');
+    return parts.length ? parts.join(' ') : 'none';
+  }
+
+  function applyBrbOverlay(ctx, W, H, now) {
+    const bm = cfg.brbMode || 'none';
+    if (bm === 'none') return;
+    let title = cfg.brbText || 'Be right back';
+    let sub = '';
+    if (bm === 'reconnect') { title = 'Reconnecting...'; sub = 'Poor network connection'; }
+    else if (bm === 'lowbw') { title = 'Low Bandwidth'; sub = 'Video paused to save data'; }
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(11, 6, 22, 0.72)';
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle spinning loader ring
+    const ang = (now / 320) % (Math.PI * 2);
+    ctx.strokeStyle = 'rgba(139, 92, 246, 0.35)';
+    ctx.lineWidth = Math.max(3, Math.round(H * 0.008));
+    ctx.beginPath();
+    ctx.arc(W / 2, H / 2 - H * 0.07, Math.round(H * 0.055), 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#f5b942';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(W / 2, H / 2 - H * 0.07, Math.round(H * 0.055), ang, ang + Math.PI * 1.15);
+    ctx.stroke();
+
+    ctx.fillStyle = '#f1e9ff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 ' + Math.round(H * 0.052) + 'px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText(title, W / 2, H / 2 + H * 0.05);
+    if (sub) {
+      ctx.fillStyle = '#a893c9';
+      ctx.font = '500 ' + Math.round(H * 0.03) + 'px "Segoe UI", system-ui, sans-serif';
+      ctx.fillText(sub, W / 2, H / 2 + H * 0.115);
+    }
+    ctx.restore();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Floating Quick-Action Bar (local DOM only, invisible to call)       */
+  /* ------------------------------------------------------------------ */
+
+  function syncFloatingBar() {
+    const show = !!cfg.floatingBar && effEnabled() && pipes.size > 0;
+    if (!show) {
+      if (floatBar) { try { floatBar.el.remove(); } catch (e) {} floatBar = null; }
+      return;
+    }
+    if (!floatBar) {
+      try {
+        const el = document.createElement('div');
+        el.setAttribute('data-thanos-ui', '1');
+        el.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:2147483645;' +
+          'display:flex;align-items:center;gap:5px;padding:6px 9px;border-radius:999px;' +
+          'background:rgba(20,9,31,0.9);border:1px solid #5b3b96;color:#f1e9ff;' +
+          'box-shadow:0 8px 26px rgba(0,0,0,0.55);font:600 12px/1 "Segoe UI",system-ui,sans-serif;' +
+          'backdrop-filter:blur(8px);user-select:none;';
+
+        const mkBtn = (txt, title, onClick) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = txt;
+          b.title = title;
+          b.style.cssText = 'border:1px solid #3b2663;background:#281744;color:#f1e9ff;' +
+            'border-radius:999px;padding:5px 8px;cursor:pointer;font-size:12px;line-height:1;';
+          b.onclick = (e) => { e.stopPropagation(); onClick(); };
+          return b;
+        };
+
+        const handle = document.createElement('span');
+        handle.textContent = '⋮⋮';
+        handle.title = 'Drag quick bar';
+        handle.style.cssText = 'cursor:grab;color:#a893c9;padding:0 3px;font-size:12px;';
+
+        const btnSnap = mkBtn('👊', 'Snap / Restore (Alt+Shift+S)', () => toggleSnap());
+        const btnFrz = mkBtn('❄️', 'Freeze Frame (Alt+Shift+F)', () => patchCfg({ freezeOn: !cfg.freezeOn }));
+        const btnSlow = mkBtn('📡', 'Slow Internet Video+Voice (Alt+Shift+G)', () => {
+          const on = !(cfg.slowVideoOn || cfg.audioGlitchOn);
+          patchCfg({ slowVideoOn: on, audioGlitchOn: on });
+        });
+        const btnSil = mkBtn('🔇', 'Zero-Noise Silent Mic (Alt+Shift+M)', () => patchCfg({ micSilent: !cfg.micSilent }));
+        const btnLoop = mkBtn('⏺️', 'Record / Play Attentive Loop', () => {
+          if (loopRec.active) stopLoopRecording(true);
+          else if (cfg.feedMode === 'loop') patchCfg({ feedMode: 'camera' });
+          else startLoopRecording();
+        });
+        const btnFace = mkBtn('🎭', 'Toggle Face Blur Privacy', () => {
+          patchCfg({ facePrivacy: cfg.facePrivacy === 'none' ? 'blur' : 'none' });
+        });
+        const tag = document.createElement('span');
+        tag.style.cssText = 'font-size:10.5px;color:#f5b942;padding:0 4px;font-weight:700;';
+        const btnMin = mkBtn('—', 'Collapse / Expand', () => {
+          floatBarCollapsed = !floatBarCollapsed;
+          syncFloatingBar();
+        });
+
+        el.append(handle, btnSnap, btnFrz, btnSlow, btnSil, btnLoop, btnFace, tag, btnMin);
+
+        // Simple drag
+        let drag = null;
+        handle.onmousedown = (ev) => {
+          ev.preventDefault();
+          const r = el.getBoundingClientRect();
+          drag = { dx: ev.clientX - r.left, dy: ev.clientY - r.top };
+          el.style.right = 'auto';
+          el.style.bottom = 'auto';
+          el.style.left = r.left + 'px';
+          el.style.top = r.top + 'px';
+        };
+        window.addEventListener('mousemove', (ev) => {
+          if (!drag) return;
+          el.style.left = clamp(ev.clientX - drag.dx, 4, window.innerWidth - 80) + 'px';
+          el.style.top = clamp(ev.clientY - drag.dy, 4, window.innerHeight - 40) + 'px';
+        });
+        window.addEventListener('mouseup', () => { drag = null; });
+
+        (document.body || document.documentElement).appendChild(el);
+        floatBar = { el, btnSnap, btnFrz, btnSlow, btnSil, btnLoop, btnFace, tag, btnMin };
+      } catch (e) { return; }
+    }
+
+    const paintToggle = (btn, active) => {
+      btn.style.borderColor = active ? '#f5b942' : '#3b2663';
+      btn.style.background = active ? 'rgba(139,92,246,0.45)' : '#281744';
+    };
+    const kids = [floatBar.btnSnap, floatBar.btnFrz, floatBar.btnSlow, floatBar.btnSil, floatBar.btnLoop, floatBar.btnFace, floatBar.tag];
+    kids.forEach((k) => { k.style.display = floatBarCollapsed ? 'none' : ''; });
+    floatBar.btnMin.textContent = floatBarCollapsed ? '⚡' : '—';
+
+    paintToggle(floatBar.btnSnap, persona.mode === 'gone' || persona.mode === 'dissolving');
+    paintToggle(floatBar.btnFrz, !!cfg.freezeOn);
+    paintToggle(floatBar.btnSlow, !!(cfg.slowVideoOn || cfg.audioGlitchOn));
+    paintToggle(floatBar.btnSil, !!cfg.micSilent);
+    paintToggle(floatBar.btnLoop, loopRec.active || cfg.feedMode === 'loop');
+    paintToggle(floatBar.btnFace, cfg.facePrivacy && cfg.facePrivacy !== 'none');
+  }
+
+  function updateFloatingBarStatus(now) {
+    if (!floatBar) return;
+    if (loopRec.active) {
+      const sec = ((now - loopRec.startedAt) / 1000).toFixed(1);
+      floatBar.tag.textContent = 'REC ' + sec + 's';
+      floatBar.btnLoop.textContent = '⏹️';
+    } else {
+      floatBar.btnLoop.textContent = '⏺️';
+      const flags = [];
+      if (cfg.freezeOn) flags.push('FRZ');
+      if (cfg.micSilent) flags.push('0-MIC');
+      if (cfg.slowVideoOn || cfg.audioGlitchOn) flags.push('LAG');
+      if (cfg.feedMode === 'loop') flags.push('LOOP');
+      floatBar.tag.textContent = flags.join(' · ');
+    }
   }
 
   /* ------------------------------------------------------------------ */
@@ -1636,15 +2170,33 @@
     const on = effEnabled();
     const realOctx = pipe._realOctx || (pipe._realOctx = pipe.octx);
     const useSlow = !!cfg.slowVideoOn && on;
-    if (useSlow) {
+    const useBrb = !!(cfg.brbMode && cfg.brbMode !== 'none') && on;
+    const useFreeze = !!cfg.freezeOn && on;
+
+    if (!useFreeze) pipe.freezeValid = false;
+
+    if (useSlow || useBrb || useFreeze) {
       ensureSlowNetBuffers(pipe);
-      pipe.octx = pipe.stageCtx;
-      try {
-        drawPipeCore(pipe, now);
-      } finally {
-        pipe.octx = realOctx;
+      if (useFreeze) {
+        report('frozen');
+        if (!pipe.freezeC) {
+          pipe.freezeC = makeCanvas(pipe.W, pipe.H);
+          pipe.freezeCtx = pipe.freezeC.getContext('2d');
+          selfCanvases.add(pipe.freezeC);
+        }
+        if (!pipe.freezeValid) {
+          pipe.octx = pipe.freezeCtx;
+          try { drawPipeCore(pipe, now); } finally { pipe.octx = realOctx; }
+          pipe.freezeValid = true;
+        }
+        pipe.stageCtx.drawImage(pipe.freezeC, 0, 0);
+      } else {
+        pipe.octx = pipe.stageCtx;
+        try { drawPipeCore(pipe, now); } finally { pipe.octx = realOctx; }
       }
-      applySlowNetVideo(pipe, now, realOctx);
+      if (useBrb) applyBrbOverlay(pipe.stageCtx, pipe.W, pipe.H, now);
+      if (useSlow) applySlowNetVideo(pipe, now, realOctx);
+      else realOctx.drawImage(pipe.stage, 0, 0);
     } else {
       pipe.octx = realOctx;
       pipe.freezeUntil = 0;
@@ -1665,21 +2217,25 @@
       return;
     }
 
-    // Alternate feed modes: Mirror host video, Display/Tab capture, or Custom video (never show user's face).
-    if (cfg.feedMode === 'mirror' || cfg.feedMode === 'display' || cfg.feedMode === 'custom-video') {
+    // Alternate feed modes: Mirror, Display/Tab, Custom video, or Attentive Loop (never show live face unless loop).
+    if (cfg.feedMode === 'mirror' || cfg.feedMode === 'display' ||
+        cfg.feedMode === 'custom-video' || cfg.feedMode === 'loop') {
       const isMirror = cfg.feedMode === 'mirror';
       const isDisplay = cfg.feedMode === 'display';
+      const isLoop = cfg.feedMode === 'loop';
       const fg = isMirror ? pickMirrorVideo(now)
         : isDisplay ? getDisplayVideoSource()
+        : isLoop ? getLoopVideoFrame(now)
         : getCustomVideoSource();
       if (mode === 'visible') {
         report(
           isMirror ? (fg ? 'mirroring' : 'mirror-wait')
             : isDisplay ? (fg ? 'displaying' : 'display-wait')
+            : isLoop ? (fg ? 'looping' : 'armed')
             : 'custom-vid'
         );
         if (fg) {
-          try { drawTransformed(pipe.octx, fg, W, H, false, true); } catch (e) {
+          try { drawTransformed(pipe.octx, fg, W, H, false, true, isLoop); } catch (e) {
             pipe.octx.fillStyle = '#0b0616';
             pipe.octx.fillRect(0, 0, W, H);
           }
@@ -1697,9 +2253,9 @@
         return;
       }
 
-      // Dissolving / materializing with mirror or custom video foreground.
+      // Dissolving / materializing with alternate foreground.
       if (fg) {
-        try { drawTransformed(pipe.wctx, fg, W, H, false, true); } catch (e) {
+        try { drawTransformed(pipe.wctx, fg, W, H, false, true, isLoop); } catch (e) {
           pipe.wctx.fillStyle = '#0b0616';
           pipe.wctx.fillRect(0, 0, W, H);
         }
@@ -1738,23 +2294,36 @@
 
     // Feed the segmentation engine (downscaled + throttled to ~15 fps).
     maybeSendFrame(pipe, now);
+    updateFaceBox(now);
 
     const hasTransform = !!(cfg.mirrorFlipH || cfg.mirrorFlipV || (cfg.mirrorRotate | 0));
+    const camFilterStr = buildCamFilter();
+    const zoom = clamp(parseFloat(cfg.camZoom) || 1, 1, 2.5);
+    const hasCamAdjust = zoom > 1.02 || camFilterStr !== 'none';
+    const hasFacePriv = !!(cfg.facePrivacy && cfg.facePrivacy !== 'none');
 
-    // TRUE passthrough: visible + "None" background + no flip/rotate -> camera as-is.
-    // Only the tiny background-model updater runs on the side.
-    if (mode === 'visible' && cfg.bgMode === 'none') {
-      try {
-        if (hasTransform) drawTransformed(pipe.octx, pipe.video, W, H, false, true);
-        else pipe.octx.drawImage(pipe.video, 0, 0, W, H);
-      } catch (e) { return; }
+    // TRUE passthrough: visible + "None" background + no transforms/filters/privacy -> camera as-is.
+    if (mode === 'visible' && cfg.bgMode === 'none' && !hasTransform && !hasCamAdjust && !hasFacePriv) {
+      try { pipe.octx.drawImage(pipe.video, 0, 0, W, H); } catch (e) { return; }
       updateRoomModel(pipe, now);
       drawParticlesTo(pipe.octx);
       return;
     }
 
-    // Full composite path (other bg modes, dissolving, gone, materializing).
-    try { pipe.wctx.drawImage(pipe.video, 0, 0, W, H); } catch (e) { return; }
+    // Draw adjusted camera into pipe.work (unflipped so gMask & faceBox align).
+    try {
+      drawCamSource(pipe.wctx, pipe.video, W, H, zoom, camFilterStr);
+    } catch (e) { return; }
+
+    if (hasFacePriv) applyFacePrivacy(pipe.wctx, pipe.work, W, H, pipe);
+
+    if (mode === 'visible' && cfg.bgMode === 'none') {
+      if (hasTransform) drawTransformed(pipe.octx, pipe.work, W, H, false, true, false);
+      else pipe.octx.drawImage(pipe.work, 0, 0);
+      updateRoomModel(pipe, now);
+      drawParticlesTo(pipe.octx);
+      return;
+    }
 
     updateRoomModel(pipe, now);
     drawBase(pipe, now);
@@ -1782,7 +2351,8 @@
       p.drawImage(gMask, 0, 0, W, H);
     } else {
       // Waiting for the first mask: show raw frame.
-      pipe.octx.drawImage(pipe.work, 0, 0);
+      if (hasTransform) drawTransformed(pipe.octx, pipe.work, W, H, false, false, false);
+      else pipe.octx.drawImage(pipe.work, 0, 0);
       drawParticlesTo(pipe.octx);
       return;
     }
@@ -1805,7 +2375,7 @@
 
     pipe.octx.save();
     pipe.octx.globalAlpha = clamp(alpha, 0, 1);
-    if (hasTransform) drawTransformed(pipe.octx, pipe.person, W, H, false, false);
+    if (hasTransform) drawTransformed(pipe.octx, pipe.person, W, H, false, false, false);
     else pipe.octx.drawImage(pipe.person, 0, 0);
     pipe.octx.restore();
     drawParticlesTo(pipe.octx);
@@ -1898,7 +2468,21 @@
     ctx.drawImage(src, (W - dw) / 2, (H - dh) / 2, dw, dh);
   }
 
-  function drawTransformed(ctx, src, W, H, cover, clearBg) {
+  function drawCamSource(ctx, src, W, H, zoom, filterStr) {
+    const sw = src.videoWidth || src.width || 16;
+    const sh = src.videoHeight || src.height || 9;
+    const z = clamp(zoom || 1, 1, 2.5);
+    const cw = sw / z;
+    const ch = sh / z;
+    const cx = (sw - cw) / 2;
+    const cy = (sh - ch) / 2;
+    ctx.save();
+    if (filterStr && filterStr !== 'none') ctx.filter = filterStr;
+    ctx.drawImage(src, cx, cy, cw, ch, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  function drawTransformed(ctx, src, W, H, cover, clearBg, allowCamAdjust) {
     const flipH = !!cfg.mirrorFlipH;
     const flipV = !!cfg.mirrorFlipV;
     const rot = ((cfg.mirrorRotate | 0) % 360 + 360) % 360;
@@ -1908,17 +2492,24 @@
     }
     const sw = src.videoWidth || src.width || 16;
     const sh = src.videoHeight || src.height || 9;
+    const z = allowCamAdjust ? clamp(parseFloat(cfg.camZoom) || 1, 1, 2.5) : 1;
+    const cw = sw / z;
+    const ch = sh / z;
+    const sx = (sw - cw) / 2;
+    const sy = (sh - ch) / 2;
     const swap = (rot === 90 || rot === 270);
     const availW = swap ? H : W;
     const availH = swap ? W : H;
-    const s = cover ? Math.max(availW / sw, availH / sh) : Math.min(availW / sw, availH / sh);
-    const dw = sw * s, dh = sh * s;
+    const s = cover ? Math.max(availW / cw, availH / ch) : Math.min(availW / cw, availH / ch);
+    const dw = cw * s, dh = ch * s;
+    const fStr = allowCamAdjust ? buildCamFilter() : 'none';
     ctx.save();
+    if (fStr && fStr !== 'none') ctx.filter = fStr;
     ctx.translate(W / 2, H / 2);
     if (flipH) ctx.scale(-1, 1);
     if (flipV) ctx.scale(1, -1);
     if (rot) ctx.rotate(rot * Math.PI / 180);
-    ctx.drawImage(src, -dw / 2, -dh / 2, dw, dh);
+    ctx.drawImage(src, sx, sy, cw, ch, -dw / 2, -dh / 2, dw, dh);
     ctx.restore();
   }
 
@@ -1930,7 +2521,15 @@
     if (!iframeReady || now - pipe.lastSend < 66) return;
     pipe.lastSend = now;
     try {
-      pipe.sCtx.drawImage(pipe.video, 0, 0, pipe.sendW, pipe.sendH);
+      const zoom = clamp(parseFloat(cfg.camZoom) || 1, 1, 2.5);
+      if (zoom > 1.02) {
+        const sw = pipe.video.videoWidth || 16;
+        const sh = pipe.video.videoHeight || 9;
+        const cw = sw / zoom, ch = sh / zoom;
+        pipe.sCtx.drawImage(pipe.video, (sw - cw) / 2, (sh - ch) / 2, cw, ch, 0, 0, pipe.sendW, pipe.sendH);
+      } else {
+        pipe.sCtx.drawImage(pipe.video, 0, 0, pipe.sendW, pipe.sendH);
+      }
       createImageBitmap(pipe.sendC).then((bmp) => {
         sendToFrame({ t: 'frame', bmp }, [bmp]);
       }).catch(() => {});
@@ -2219,6 +2818,20 @@
     else startDissolve();
   }
 
+  window.addEventListener('thanos-query-loop', (e) => {
+    const reqId = e && e.detail && e.detail.reqId;
+    const status = {
+      recording: loopRec.active,
+      frames: loopRec.frames.length,
+      elapsedMs: loopRec.active ? Math.max(0, Math.round(performance.now() - loopRec.startedAt)) : 0,
+      targetMs: loopRec.targetMs,
+      armed: pipes.size > 0
+    };
+    try {
+      window.dispatchEvent(new CustomEvent('thanos-loop-reply', { detail: { reqId, status } }));
+    } catch (err) {}
+  });
+
   window.addEventListener('thanos-cmd', (e) => {
     const a = String(e.detail || '');
     if (a === 'snap') startDissolve();
@@ -2226,6 +2839,13 @@
     else if (a === 'toggle') toggleSnap();
     else if (a === 'pick-display') showDisplayPicker(null);
     else if (a === 'pick-tile') startTilePicker();
+    else if (a === 'start-loop-rec') startLoopRecording();
+    else if (a === 'stop-loop-rec') stopLoopRecording(true);
+    else if (a === 'clear-loop') {
+      clearLoopFrames();
+      if (cfg.feedMode === 'loop') patchCfg({ feedMode: 'camera' });
+      syncFloatingBar();
+    }
   });
 
   window.__THANOS_API__ = {
@@ -2234,6 +2854,9 @@
     toggle: toggleSnap,
     pickDisplay: () => startDisplayCapture(null),
     pickTile: startTilePicker,
+    startLoop: startLoopRecording,
+    stopLoop: () => stopLoopRecording(true),
+    clearLoop: clearLoopFrames,
     state: () => persona.mode,
     cfg: () => Object.assign({}, cfg)
   };
