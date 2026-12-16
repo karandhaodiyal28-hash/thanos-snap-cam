@@ -10,6 +10,9 @@ const DEFAULTS = {
   sitePrefs: {},
   feedMode: 'camera',      // camera | mirror | display | custom-video
   mirrorTarget: 'auto',    // auto | v1 | v2 ...
+  mirrorFlipH: false,      // horizontal mirror flip
+  mirrorFlipV: false,      // vertical upside-down flip
+  mirrorRotate: 0,         // 0 | 90 | 180 | 270
   snapDetect: true,
   sensitivity: 'medium',
   bgMode: 'none',          // none | blur | preset | solid | custom | custom-video

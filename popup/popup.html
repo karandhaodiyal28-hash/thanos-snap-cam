@@ -37,7 +37,9 @@
       <div class="label big">Camera Feed</div>
       <div class="radios col">
         <label class="radio"><input type="radio" name="feedMode" value="camera"><span>My camera (normal + snap effects)</span></label>
-        <label class="radio"><input type="radio" name="feedMode" value="mirror"><span>Mirror host video (auto same-tab call)</span></label>
+        <label class="radio"><input type="radio" name="feedMode" value="mirror"><span>Mirror any participant / screen</span>
+          <button id="btnPickTile" class="btn tiny" type="button" title="Click any video tile directly on the call page">Pick on Page</button>
+        </label>
         <label class="radio"><input type="radio" name="feedMode" value="display"><span>Pick Tab / Screen (other tab or app)</span>
           <button id="btnPickDisplay" class="btn tiny" type="button">Select&hellip;</button>
         </label>
@@ -47,13 +49,22 @@
       </div>
       <div id="mirrorBox" class="subbox hidden">
         <div class="row">
-          <div class="grow"><div class="label">Target video</div></div>
-          <select id="mirrorTarget">
-            <option value="auto">Auto (largest / host)</option>
-          </select>
-          <button id="btnRefreshVideos" class="btn tiny" type="button" title="Scan videos on this page">&#8635;</button>
+          <div class="grow"><div class="label">Select participant / screen</div></div>
+          <button id="btnRefreshVideos" class="btn tiny" type="button" title="Rescan call participants">&#8635; Scan</button>
+          <button id="btnPickTileSub" class="btn tiny" type="button" title="Click directly on any video tile on the call">&#127919; Click Tile</button>
         </div>
-        <div class="hint" id="mirrorHint">Auto-picks the active host video (never your own face)</div>
+        <div id="videoGrid" class="vgrid"></div>
+        <div class="hint" id="mirrorHint">Pick anyone from the grid or click a tile directly on the call</div>
+      </div>
+      <div class="subbox">
+        <div class="row">
+          <div class="grow"><div class="label">Flip / Rotate</div></div>
+          <button id="btnFlipH" class="btn tiny toggle" type="button" title="Mirror horizontally (left-right)">&#8596; Flip H</button>
+          <button id="btnFlipV" class="btn tiny toggle" type="button" title="Flip vertically (upside-down)">&#8597; Flip V</button>
+          <button id="btnRotate" class="btn tiny toggle" type="button" title="Rotate 90 degrees">&#8635; 0&deg;</button>
+          <button id="btnResetTransform" class="btn tiny" type="button">Reset</button>
+        </div>
+        <div class="hint">Meet flips your own preview locally; use Flip H/V if others see it upside-down or backwards.</div>
       </div>
     </section>
 
@@ -163,7 +174,7 @@
 
   <footer>
     <div class="foot-top">
-      <span>100% on-device &middot; v1.2.0</span>
+      <span>100% on-device &middot; v1.3.0</span>
       <span id="toast" class="toast"></span>
     </div>
     <div class="foot-credit">

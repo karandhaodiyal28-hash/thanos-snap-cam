@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Thanos Snap Cam - Vanish & Virtual Background",
   "short_name": "ThanosSnapCam",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Snap your fingers and vanish, mirror the host video, or use your own video/image as camera or virtual background. 100% on-device.",
   "minimum_chrome_version": "111",
   "permissions": ["storage", "unlimitedStorage", "activeTab"],

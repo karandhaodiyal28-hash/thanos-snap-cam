@@ -8,6 +8,8 @@ let tab = null;
 let origin = '';
 let videoPickPurpose = 'feed'; // 'feed' | 'bg'
 let videoPreviewUrl = null;
+let selectedTarget = 'auto';
+let transformState = { mirrorFlipH: false, mirrorFlipV: false, mirrorRotate: 0 };
 
 /* ---------- helpers ---------- */
 
@@ -99,7 +101,14 @@ async function init() {
   document.querySelectorAll('input[name=bgMode]').forEach((r) => {
     r.checked = (r.value === (cfg.bgMode || 'none'));
   });
-  refreshMirrorBox(cfg.feedMode || 'camera', cfg.mirrorTarget || 'auto');
+  selectedTarget = cfg.mirrorTarget || 'auto';
+  transformState = {
+    mirrorFlipH: !!cfg.mirrorFlipH,
+    mirrorFlipV: !!cfg.mirrorFlipV,
+    mirrorRotate: ((cfg.mirrorRotate | 0) % 360 + 360) % 360
+  };
+  refreshTransformButtons();
+  refreshMirrorBox(cfg.feedMode || 'camera', selectedTarget);
   refreshPreview(cfg);
   refreshVideoPreview(cfg.customVideoMeta);
 
@@ -127,7 +136,7 @@ async function init() {
     r.addEventListener('change', () => {
       if (!r.checked) return;
       save({ feedMode: r.value });
-      refreshMirrorBox(r.value, $('mirrorTarget').value || 'auto');
+      refreshMirrorBox(r.value, selectedTarget);
       if (r.value === 'display') {
         sendCmd('pick-display').catch(() => toast('Open a call tab first'));
       }
@@ -138,15 +147,41 @@ async function init() {
     document.querySelectorAll('input[name=feedMode]').forEach((r) => {
       r.checked = (r.value === 'display');
     });
-    refreshMirrorBox('display', 'auto');
+    refreshMirrorBox('display', selectedTarget);
     sendCmd('pick-display')
       .then(() => window.close())
       .catch(() => toast('Open a call tab with camera first'));
   });
-  $('mirrorTarget').addEventListener('change', (e) => {
-    save({ mirrorTarget: e.target.value, feedMode: 'mirror' });
-  });
+  const triggerTilePick = () => {
+    sendCmd('pick-tile')
+      .then(() => window.close())
+      .catch(() => toast('Open a call tab first'));
+  };
+  $('btnPickTile').addEventListener('click', triggerTilePick);
+  $('btnPickTileSub').addEventListener('click', triggerTilePick);
   $('btnRefreshVideos').addEventListener('click', () => scanPageVideos(true));
+
+  $('btnFlipH').addEventListener('click', () => {
+    transformState.mirrorFlipH = !transformState.mirrorFlipH;
+    save({ mirrorFlipH: transformState.mirrorFlipH });
+    refreshTransformButtons();
+  });
+  $('btnFlipV').addEventListener('click', () => {
+    transformState.mirrorFlipV = !transformState.mirrorFlipV;
+    save({ mirrorFlipV: transformState.mirrorFlipV });
+    refreshTransformButtons();
+  });
+  $('btnRotate').addEventListener('click', () => {
+    transformState.mirrorRotate = (transformState.mirrorRotate + 90) % 360;
+    save({ mirrorRotate: transformState.mirrorRotate });
+    refreshTransformButtons();
+  });
+  $('btnResetTransform').addEventListener('click', () => {
+    transformState = { mirrorFlipH: false, mirrorFlipV: false, mirrorRotate: 0 };
+    save(transformState);
+    refreshTransformButtons();
+    toast('Orientation reset');
+  });
 
   document.querySelectorAll('input[name=effectMode]').forEach((r) => {
     r.addEventListener('change', () => { if (r.checked) save({ effectMode: r.value }); });
@@ -234,42 +269,108 @@ function refreshPreview(cfg) {
   }
 }
 
-/* ---------- mirror host video scanner ---------- */
+/* ---------- orientation controls ---------- */
+
+function refreshTransformButtons() {
+  $('btnFlipH').classList.toggle('on', !!transformState.mirrorFlipH);
+  $('btnFlipV').classList.toggle('on', !!transformState.mirrorFlipV);
+  const rotBtn = $('btnRotate');
+  rotBtn.textContent = '↻ ' + transformState.mirrorRotate + '°';
+  rotBtn.classList.toggle('on', transformState.mirrorRotate !== 0);
+}
+
+/* ---------- mirror participant grid scanner ---------- */
 
 function refreshMirrorBox(feedMode, savedTarget) {
+  if (savedTarget) selectedTarget = savedTarget;
   const box = $('mirrorBox');
   if (feedMode === 'mirror') {
     box.classList.remove('hidden');
-    scanPageVideos(false, savedTarget);
+    scanPageVideos(false, selectedTarget);
   } else {
     box.classList.add('hidden');
   }
 }
 
+function renderVideoGrid(remoteList) {
+  const grid = $('videoGrid');
+  grid.innerHTML = '';
+
+  const makeCard = (id, title, resTxt, badgeTxt, badgeCls, thumbData) => {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'vcard' + (selectedTarget === id ? ' active' : '');
+
+    const th = document.createElement('div');
+    th.className = 'vthumb';
+    if (thumbData) {
+      const im = document.createElement('img');
+      im.src = thumbData;
+      im.alt = '';
+      th.appendChild(im);
+    } else {
+      th.textContent = id === 'auto' ? 'AUTO (Host / Largest)' : 'No preview';
+    }
+
+    const nm = document.createElement('div');
+    nm.className = 'vname';
+    nm.textContent = title;
+
+    const mt = document.createElement('div');
+    mt.className = 'vmeta';
+    const rs = document.createElement('span');
+    rs.textContent = resTxt;
+    mt.appendChild(rs);
+    if (badgeTxt) {
+      const bg = document.createElement('span');
+      bg.className = 'vbadge ' + (badgeCls || '');
+      bg.textContent = badgeTxt;
+      mt.appendChild(bg);
+    }
+
+    card.appendChild(th);
+    card.appendChild(nm);
+    card.appendChild(mt);
+    card.addEventListener('click', () => {
+      selectedTarget = id;
+      save({ feedMode: 'mirror', mirrorTarget: id });
+      renderVideoGrid(remoteList);
+      toast('Selected: ' + title);
+    });
+    return card;
+  };
+
+  grid.appendChild(makeCard('auto', 'Auto (Host / Largest)', 'Smart', 'AUTO', 'live', ''));
+  remoteList.forEach((v) => {
+    const res = v.vw && v.vh ? (v.vw + '×' + v.vh) : 'active';
+    const badge = v.isScreen ? 'SCREEN' : (v.kind === 'canvas' ? 'CANVAS' : (v.playing ? 'LIVE' : 'PAUSED'));
+    const bCls = v.isScreen ? 'scr' : (v.playing ? 'live' : '');
+    grid.appendChild(makeCard(v.id, v.title || v.label, res, badge, bCls, v.thumb));
+  });
+}
+
 function scanPageVideos(showToast, savedTarget) {
-  const sel = $('mirrorTarget');
-  const prevVal = savedTarget || sel.value || 'auto';
-  if (!tab || !tab.id) return;
+  if (savedTarget) selectedTarget = savedTarget;
+  if (!tab || !tab.id) {
+    renderVideoGrid([]);
+    return;
+  }
   chrome.tabs.sendMessage(tab.id, { t: 'thanos-get-videos' }, (r) => {
     if (chrome.runtime.lastError || !r || !r.ok) {
-      $('mirrorHint').textContent = 'Reload the call page to detect host videos';
+      renderVideoGrid([]);
+      $('mirrorHint').textContent = 'Reload the call page to scan participants';
       return;
     }
     const remote = (r.videos || []).filter((v) => !v.isSelf && v.ready);
-    sel.innerHTML = '<option value="auto">Auto (largest / host)</option>';
-    remote.forEach((v) => {
-      const opt = document.createElement('option');
-      opt.value = v.id;
-      opt.textContent = v.label;
-      sel.appendChild(opt);
-    });
-    if ([...sel.options].some((o) => o.value === prevVal)) sel.value = prevVal;
-    else sel.value = 'auto';
+    if (selectedTarget !== 'auto' && !remote.some((v) => v.id === selectedTarget)) {
+      // Keep selection if user just picked it or fall back gracefully in UI display
+    }
+    renderVideoGrid(remote);
 
     $('mirrorHint').textContent = remote.length
-      ? (remote.length + ' host/remote video' + (remote.length > 1 ? 's' : '') + ' detected')
-      : 'No host video active yet (shows dark screen, never your face)';
-    if (showToast) toast(remote.length ? ('Found ' + remote.length + ' video(s)') : 'No host video found yet');
+      ? (remote.length + ' participant / screen feed' + (remote.length > 1 ? 's' : '') + ' found — click one to mirror')
+      : 'No remote feed detected yet (try "Click Tile" or "Pick Tab / Screen")';
+    if (showToast) toast(remote.length ? ('Found ' + remote.length + ' feed(s)') : 'No remote feed found yet');
   });
 }
 

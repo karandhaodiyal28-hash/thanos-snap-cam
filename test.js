@@ -17,6 +17,13 @@
     });
   }
   chrome.storage.onChanged.addListener(pushCfg);
+  window.addEventListener('thanos-picked-target', (e) => {
+    const d = e && e.detail;
+    if (!d || (!d.targetId && !d.feedMode)) return;
+    const up = { feedMode: d.feedMode || 'mirror' };
+    if (d.targetId) up.mirrorTarget = d.targetId;
+    chrome.storage.local.set(up);
+  });
   pushCfg();
   setTimeout(pushCfg, 300); // engine announces readiness with retries
 
@@ -94,11 +101,26 @@
   const _start = $('start');
   _start.addEventListener('click', () => setTimeout(startMeter, 400));
 
+  $('pickTile').addEventListener('click', () => {
+    if (window.__THANOS_API__ && window.__THANOS_API__.pickTile) {
+      window.__THANOS_API__.pickTile();
+    }
+  });
   $('pickTab').addEventListener('click', () => {
     chrome.storage.local.set({ feedMode: 'display' }, () => {
       if (window.__THANOS_API__ && window.__THANOS_API__.pickDisplay) {
         window.__THANOS_API__.pickDisplay();
       }
+    });
+  });
+  $('flipH').addEventListener('click', () => {
+    chrome.storage.local.get('mirrorFlipH', (s) => {
+      chrome.storage.local.set({ mirrorFlipH: !s.mirrorFlipH });
+    });
+  });
+  $('flipV').addEventListener('click', () => {
+    chrome.storage.local.get('mirrorFlipV', (s) => {
+      chrome.storage.local.set({ mirrorFlipV: !s.mirrorFlipV });
     });
   });
 

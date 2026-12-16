@@ -83,11 +83,38 @@ main { padding: 0 12px; }
 .btn.snap    { background: linear-gradient(135deg, #a855f7, #6d28d9); flex: 1.2; box-shadow: 0 2px 14px rgba(139,92,246,.4); }
 .btn.restore { background: linear-gradient(135deg, #f5b942, #d97706); color: #241300; flex: 1; }
 .btn.tiny    { padding: 4px 10px; font-size: 11px; background: var(--card2); border: 1px solid var(--line); }
+.btn.toggle.on { background: rgba(139,92,246,.28); border-color: var(--gold); color: var(--gold); }
 .btn.danger  { color: var(--danger); border-color: rgba(248,113,113,.4); }
 .btn.wide    { width: 100%; }
 .btn.ghost   { background: transparent; border: 1px solid var(--line); }
 .btn.ghost:hover { border-color: var(--acc); }
 .actions { display: flex; gap: 8px; }
+
+/* visual participant grid */
+.vgrid {
+  display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px;
+  margin: 6px 0; max-height: 185px; overflow-y: auto; padding-right: 2px;
+}
+.vcard {
+  display: flex; flex-direction: column; gap: 3px;
+  background: var(--card2); border: 1px solid var(--line); border-radius: 8px;
+  padding: 5px; cursor: pointer; text-align: left; color: var(--txt);
+  transition: border-color .15s, background .15s;
+}
+.vcard:hover { border-color: var(--acc); }
+.vcard.active { border-color: var(--gold); background: rgba(245,185,66,.12); }
+.vcard .vthumb {
+  width: 100%; height: 52px; border-radius: 5px; object-fit: cover;
+  background: #0b0616; border: 1px solid rgba(255,255,255,.06);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; color: var(--dim); overflow: hidden;
+}
+.vcard .vthumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.vcard .vname { font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vcard .vmeta { display: flex; justify-content: space-between; align-items: center; font-size: 10px; color: var(--dim); }
+.vcard .vbadge { padding: 0 5px; border-radius: 999px; font-size: 9px; font-weight: 700; border: 1px solid var(--line); }
+.vcard .vbadge.scr { color: var(--gold); border-color: rgba(245,185,66,.5); }
+.vcard .vbadge.live { color: var(--ok); border-color: rgba(52,211,153,.4); }
 
 /* inputs */
 select, input[type="color"] {

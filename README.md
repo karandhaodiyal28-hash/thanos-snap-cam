@@ -12,6 +12,20 @@ using the standard camera API.
 
 ---
 
+## What's new in v1.3
+
+- **Multi-participant visual picker:** see live thumbnail previews + extracted
+  participant names / screen-share labels right in the popup, or use
+  **Pick on Page / Click Tile** to click directly on any person or screen
+  share in Google Meet / Zoom / Teams.
+- **Orientation controls (Flip H / Flip V / Rotate 90°):** fix inverted,
+  mirrored, or sideways video feeds in real time.
+- **Region-Capture Antidote (`CropTarget`):** if a host tile uses a protected
+  or cross-origin embed that cannot be read directly from the DOM, the tile
+  picker offers 1-click tab region capture cropped to that exact tile.
+- **Stronger Google Meet tracking:** ignores Meet's `[data-is-self="true"]`
+  self-view and polls active `RTCPeerConnection` receivers dynamically.
+
 ## What's new in v1.2
 
 - **Mirror host video (hide your face):** automatically captures the host/remote
